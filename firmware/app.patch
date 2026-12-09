@@ -1,0 +1,1098 @@
+diff --git a/src/seedsigner/gui/lvgl_screen_runner.py b/src/seedsigner/gui/lvgl_screen_runner.py
+index e4d2c43a..5f9fd193 100644
+--- a/src/seedsigner/gui/lvgl_screen_runner.py
++++ b/src/seedsigner/gui/lvgl_screen_runner.py
+@@ -613,9 +613,12 @@ def run_lvgl_screen(screen, *, attrs=None):
+         _sleep_ms(20)
+ 
+ 
+-def run_loading_screen(text=None):
++def run_loading_screen(text=None, progress=None):
+     """Show the native self-animating loading spinner (fire-and-forget).
+ 
++    ``progress`` (0 to 100) adds a progress bar with a percentage, which
++    set_loading_screen_progress() advances.
++
+     Unlike ``run_lvgl_screen``, the loading screen produces no terminal event and is NOT
+     polled: it is a pure builder that returns immediately. The native pump task animates
+     the spinner on its own while the calling thread blocks in a long task; dismiss it
+@@ -632,9 +635,19 @@ def run_loading_screen(text=None):
+         return  # native module absent (dev/CI)
+     if not hasattr(_lv, "loading_spinner_screen"):
+         return  # deployed firmware/.so predates the binding
+-    cfg = {"text": text} if text else None
++    cfg = {}
++    if text:
++        cfg["text"] = text
++    if progress is not None:
++        cfg["progress"] = progress
+     _lv.clear_result_queue()
+-    _lv.loading_spinner_screen(cfg)
++    _lv.loading_spinner_screen(cfg or None)
++
++
++def set_loading_screen_progress(percent):
++    """Advance the loading screen's progress bar. A no-op where the native module has none."""
++    if hasattr(_lv, "loading_spinner_set_progress"):
++        _lv.loading_spinner_set_progress(percent)
+ 
+ 
+ def clear_screen():
+diff --git a/src/seedsigner/models/encode_qr.py b/src/seedsigner/models/encode_qr.py
+index 23b0f6de..d5f729f7 100644
+--- a/src/seedsigner/models/encode_qr.py
++++ b/src/seedsigner/models/encode_qr.py
+@@ -7,6 +7,7 @@ from collections import namedtuple
+ from embit import bip32
+ from embit.networks import NETWORKS
+ from embit.psbt import PSBT
++from seedsigner.compat import IS_MICROPYTHON
+ from seedsigner.helpers.ur2.encoder import UREncoder
+ from seedsigner.helpers.ur2.ur import UR
+ from seedsigner.helpers.qr import QR
+@@ -315,7 +316,12 @@ def _vertical_resolution() -> int:
+     Falls back to the smallest supported panel (240) when no Renderer is configured yet — e.g.
+     a unit test that builds an encoder directly — so resolving density never crashes."""
+     try:
+-        from seedsigner.gui.renderer import Renderer
++        # The same choice as the Controller's. The PIL Renderer can't be imported on
++        # MicroPython, which would leave every panel with the 240 fallback.
++        if IS_MICROPYTHON:
++            from seedsigner.gui.lvgl_renderer import LvglRenderer as Renderer
++        else:
++            from seedsigner.gui.renderer import Renderer
+         resolution = int(Renderer.get_instance().canvas_height)
+     except Exception:
+         # Unconfigured singleton, or a mocked/absent Renderer (int() rejects a non-number).
+diff --git a/src/seedsigner/models/settings_definition.py b/src/seedsigner/models/settings_definition.py
+index b791f1e2..bba0f26b 100644
+--- a/src/seedsigner/models/settings_definition.py
++++ b/src/seedsigner/models/settings_definition.py
+@@ -469,6 +469,7 @@ class SettingsConstants:
+     SETTING__BIP85_CHILD_SEEDS = "bip85_child_seeds"
+     SETTING__ELECTRUM_SEEDS = "electrum_seeds"
+     SETTING__MESSAGE_SIGNING = "message_signing"
++    SETTING__P2MR = "p2mr"
+     SETTING__PRIVACY_WARNINGS = "privacy_warnings"
+     SETTING__DIRE_WARNINGS = "dire_warnings"
+     SETTING__QR_BRIGHTNESS_TIPS = "qr_brightness_tips"
+@@ -721,7 +722,7 @@ class SettingsDefinition:
+                       type=SettingsConstants.TYPE__SELECT_1,
+                       visibility=SettingsConstants.VISIBILITY__ADVANCED,
+                       selection_options=SettingsConstants.ALL_NETWORKS,
+-                      default_value=SettingsConstants.MAINNET),
++                      default_value=SettingsConstants.TESTNET),
+ 
+         SettingsEntry(category=SettingsConstants.CATEGORY__FEATURES,
+                       attr_name=SettingsConstants.SETTING__QR_DENSITY,
+@@ -823,6 +824,14 @@ class SettingsDefinition:
+                       visibility=SettingsConstants.VISIBILITY__ADVANCED,
+                       default_value=SettingsConstants.OPTION__DISABLED),
+ 
++        # PROTOTYPE: SHRINCS and P-521 signatures. Test networks only, so this build also
++        # starts on testnet.
++        SettingsEntry(category=SettingsConstants.CATEGORY__FEATURES,
++                      attr_name=SettingsConstants.SETTING__P2MR,
++                      display_name=_mft("P2MR (experimental)"),
++                      visibility=SettingsConstants.VISIBILITY__ADVANCED,
++                      default_value=SettingsConstants.OPTION__ENABLED),
++
+         SettingsEntry(category=SettingsConstants.CATEGORY__FEATURES,
+                       attr_name=SettingsConstants.SETTING__PRIVACY_WARNINGS,
+                       abbreviated_name="priv_warn",
+diff --git a/src/seedsigner/views/p2mr_views.py b/src/seedsigner/views/p2mr_views.py
+new file mode 100644
+index 00000000..9ee4999c
+--- /dev/null
++++ b/src/seedsigner/views/p2mr_views.py
+@@ -0,0 +1,546 @@
++"""
++PROTOTYPE: Pay-to-Merkle-Root (P2MR) transactions, signed with stateless SHRINCS or P-521.
++
++For test networks only. The wallet, the transaction checks, and the signing are in the
++`p2mr` package, outside of the app. These Views follow psbt_views, whose PSBTParser cannot
++read these psbts.
++"""
++import logging
++
++from seedsigner.compat.l10n import gettext as _
++from seedsigner.compat.l10n import ngettext
++
++from seedsigner.gui.constants import FontAwesomeIconConstants, GUIConstants, SeedSignerIconConstants, StatusType
++from seedsigner.models.settings import SettingsConstants
++from seedsigner.views.view import (BackStackView, ButtonOption, Destination, MainMenuView,
++    OptionDisabledView, RET_CODE__BACK_BUTTON, View)
++
++logger = logging.getLogger(__name__)
++
++
++
++def is_p2mr_available(settings) -> bool:
++    return (
++        settings.get_value(SettingsConstants.SETTING__P2MR) == SettingsConstants.OPTION__ENABLED
++        and settings.get_value(SettingsConstants.SETTING__NETWORK) != SettingsConstants.MAINNET
++    )
++
++
++def is_p2mr_psbt(psbt) -> bool:
++    """Whether any input spends a P2MR output: OP_2 and a 32-byte push."""
++    for inp in psbt.inputs:
++        if inp.witness_utxo is not None and inp.witness_utxo.script_pubkey.data[:2] == b"\x52\x20":
++            return True
++    return False
++
++
++def get_wallet(seed):
++    """
++    The seed's P2MR wallet. It derives each address when it's first needed, which takes
++    seconds on the ESP32. So the Seed holds on to the wallet, along with the seed_bytes that
++    it came from (a passphrase changes them).
++
++    If the caller needs any new addresses, the first one brings up a loading screen.
++    """
++    cached = getattr(seed, "p2mr_wallet", None)
++    if cached is None or cached[0] != seed.seed_bytes:
++        from p2mr.wallet import P2MRWallet
++        cached = (seed.seed_bytes, P2MRWallet(seed.seed_bytes))
++        seed.p2mr_wallet = cached
++    wallet = cached[1]
++
++    def show_loading_screen():
++        from seedsigner.gui.lvgl_screen_runner import run_loading_screen
++        wallet.on_derive = None
++        run_loading_screen(_("Deriving keys..."))
++
++    wallet.on_derive = show_loading_screen
++    return wallet
++
++
++def signature_type_name(signature_type) -> str:
++    from p2mr.wallet import SIGNATURE_TYPE__SHRINCS
++    # Names of signature schemes; not translated
++    return "SHRINCS" if signature_type == SIGNATURE_TYPE__SHRINCS else "P-521"
++
++
++def format_fee_rate(transaction, signature_type) -> str:
++    """
++    Integer math: MicroPython's floats on the ESP32 have only 32 bits. Two decimals below
++    1 sat/vB, where one would hide the difference that matters.
++    """
++    hundredths = transaction.fee * 100 // transaction.vsize(signature_type)
++    if hundredths < 100:
++        return "0.%02d sat/vB" % hundredths
++    return "%d.%d sat/vB" % (hundredths // 100, hundredths % 100 // 10)
++
++
++
++"""****************************************************************************
++    Wallet export
++****************************************************************************"""
++class P2MRWalletView(View):
++    EXPORT = ButtonOption("Export wallet", SeedSignerIconConstants.QRCODE)
++    ADDRESS = ButtonOption("Show address")
++
++    def __init__(self, seed):
++        super().__init__()
++        self.seed = seed
++
++
++    def run(self):
++        button_data = [self.EXPORT, self.ADDRESS]
++        selected_menu_num = self.run_status_screen(
++            status_type=StatusType.WARNING,
++            title=_("P2MR Wallet"),
++            status_headline=_("Test network only"),
++            text=_("Experimental signatures. Never send real bitcoin to this wallet."),
++            button_data=button_data,
++        )
++
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++
++        if button_data[selected_menu_num] == self.EXPORT:
++            return Destination(P2MRExportWalletView, view_args=dict(seed=self.seed))
++        return Destination(P2MRAddressView, view_args=dict(seed=self.seed))
++
++
++
++class P2MRExportWalletView(View):
++    """
++    The public keys that a coordinator watches this wallet with. They have no xpub, so the
++    export has the keys of every address that the coordinator can use.
++    """
++    def __init__(self, seed):
++        super().__init__()
++        self.seed = seed
++
++
++    def run(self):
++        wallet = get_wallet(self.seed)
++        from seedsigner.models.encode_qr import GenericStaticQrEncoder
++        self.run_qr_display_screen(qr_encoder=GenericStaticQrEncoder(data=wallet.export()))
++        return Destination(BackStackView)
++
++
++
++class P2MRAddressView(View):
++    def __init__(self, seed):
++        super().__init__()
++        self.seed = seed
++
++
++    def run(self):
++        from p2mr.wallet import BRANCH__RECEIVE
++        address = get_wallet(self.seed).get(BRANCH__RECEIVE, 0)
++        network = self.settings.get_value(SettingsConstants.SETTING__NETWORK)
++        self.run_screen(
++            "seed_sign_message_confirm_address_screen",
++            title=_("P2MR Address"),
++            # Not a derivation path: these keys have none to show
++            derivation_path_label=_("wallet"),
++            derivation_path="P2MR",
++            address=address.encode(SettingsConstants.map_network_to_embit(network)),
++            network=network,
++            button_data=[ButtonOption("Done")],
++        )
++        return Destination(BackStackView)
++
++
++
++"""****************************************************************************
++    Transaction review and signing
++****************************************************************************"""
++class P2MRSelectSeedView(View):
++    """
++    These psbts have no fingerprints, so unlike in PSBTSelectSeedView there is no cheap way
++    to mark the seeds that can't sign. P2MROverviewView finds out.
++    """
++    SCAN_SEED = ButtonOption("Scan a seed", SeedSignerIconConstants.QRCODE)
++    TYPE_12WORD = ButtonOption("Enter 12-word seed", FontAwesomeIconConstants.KEYBOARD)
++    TYPE_24WORD = ButtonOption("Enter 24-word seed", FontAwesomeIconConstants.KEYBOARD)
++
++    def __init__(self):
++        super().__init__()
++        if self.settings.get_value(SettingsConstants.SETTING__P2MR) == SettingsConstants.OPTION__DISABLED:
++            self.set_redirect(Destination(OptionDisabledView, view_args=dict(settings_attr=SettingsConstants.SETTING__P2MR)))
++        elif not is_p2mr_available(self.settings):
++            self.set_redirect(Destination(P2MRErrorView, view_args=dict(error="mainnet"), clear_history=True))
++
++
++    def run(self):
++        from seedsigner.controller import Controller
++        if self.controller.psbt_seed:
++            # The scan started from a seed's own menu
++            return Destination(P2MROverviewView, skip_current_view=True)
++
++        seeds = self.controller.storage.seeds
++        network = self.settings.get_value(SettingsConstants.SETTING__NETWORK)
++        button_data = [ButtonOption(seed.get_fingerprint(network), SeedSignerIconConstants.FINGERPRINT) for seed in seeds]
++        button_data += [self.SCAN_SEED, self.TYPE_12WORD, self.TYPE_24WORD]
++
++        selected_menu_num = self.run_button_list_screen(
++            title=_("Select Signer"),
++            is_button_text_centered=False,
++            button_data=button_data,
++        )
++
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++
++        if selected_menu_num < len(seeds):
++            self.controller.psbt_seed = seeds[selected_menu_num]
++            return Destination(P2MROverviewView)
++
++        # Load a seed, after which SeedOptionsView returns to this flow
++        self.controller.resume_main_flow = Controller.FLOW__PSBT
++        if button_data[selected_menu_num] == self.SCAN_SEED:
++            from seedsigner.views.scan_views import ScanSeedQRView
++            return Destination(ScanSeedQRView)
++
++        from seedsigner.views.seed_views import SeedMnemonicEntryView
++        num_words = 12 if button_data[selected_menu_num] == self.TYPE_12WORD else 24
++        self.controller.storage.init_pending_mnemonic(num_words=num_words)
++        return Destination(SeedMnemonicEntryView)
++
++
++
++class P2MROverviewView(View):
++    def __init__(self):
++        super().__init__()
++        from p2mr import transaction
++
++        wallet = get_wallet(self.controller.psbt_seed)
++        existing = self.controller.psbt_parser
++        if existing is not None and existing.wallet is wallet:
++            return
++
++        network = self.settings.get_value(SettingsConstants.SETTING__NETWORK)
++        try:
++            tx = transaction.P2MRTransaction(self.controller.psbt, wallet, SettingsConstants.map_network_to_embit(network))
++            if tx.has_scripts_without_address:
++                # The review screens could not show these in full (OP_RETURN, for one)
++                raise transaction.P2MRError("Output without an address")
++            self.controller.psbt_parser = tx
++        except transaction.P2MRNotOurInputError:
++            self.set_redirect(Destination(P2MRWrongSeedView, skip_current_view=True))
++        except transaction.P2MRNotOurChangeError:
++            self.set_redirect(Destination(P2MRErrorView, view_args=dict(error="change"), clear_history=True))
++        except transaction.P2MRUnexpectedLeafError:
++            self.set_redirect(Destination(P2MRErrorView, view_args=dict(error="suspicious"), clear_history=True))
++        except transaction.P2MRError as e:
++            logger.info("P2MR psbt refused: %s %s", type(e).__name__, e)
++            self.set_redirect(Destination(P2MRErrorView, view_args=dict(error="unsupported"), clear_history=True))
++
++
++    def run(self):
++        from seedsigner.gui.lvgl_config import btc_amount_from_sats
++        from seedsigner.models.threads import ModulePreloadThread
++        # The signed psbt's QR encoder, as in PSBTOverviewView
++        ModulePreloadThread('seedsigner.models.encode_qr').start()
++
++        tx = self.controller.psbt_parser
++        selected_menu_num = self.run_screen(
++            "psbt_overview_screen",
++            title=_("Review Transaction"),
++            button_data=[ButtonOption("Review details")],
++            btc_amount=btc_amount_from_sats(tx.spend_amount if tx.destinations else tx.change_amount),
++            num_inputs=len(tx.tx.vin),
++            num_self_transfer_outputs=0 if tx.destinations else len(tx.change),
++            num_change_outputs=len(tx.change) if tx.destinations else 0,
++            destination_addresses=[address for address, amount in tx.destinations],
++            has_op_return=False,
++            labels={
++                "one_input": _("1 input"),
++                "input_n": _("input {}"),
++                "ellipsis_series": _("[ ... ]"),
++                "recipient_n": _("recipient {}"),
++                "recipient_1": _("recipient 1"),
++                "recipient_singular": _("recipient"),
++                "self_transfer": _("self-transfer"),
++                "fee": _("fee"),
++                "op_return": _("OP_RETURN"),
++                "change": _("change"),
++            },
++        )
++
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            self.controller.psbt_seed = None
++            self.controller.psbt_parser = None
++            return Destination(BackStackView)
++
++        if not tx.change:
++            return Destination(P2MRNoChangeWarningView)
++        return Destination(P2MRMathView)
++
++
++
++class P2MRNoChangeWarningView(View):
++    def run(self):
++        selected_menu_num = self.run_status_screen(
++            status_type=StatusType.WARNING,
++            status_headline=_("Full Spend!"),
++            text=_("This transaction spends its entire input value. No change is coming back to your wallet."),
++            button_data=[ButtonOption("Continue")],
++        )
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++        return Destination(P2MRMathView, skip_current_view=True)
++
++
++
++class P2MRMathView(View):
++    def run(self):
++        from seedsigner.gui.lvgl_config import format_btc, format_sats
++        tx = self.controller.psbt_parser
++
++        # As in PSBTMathView: the fee stays in sats in btc mode
++        is_btc = tx.input_amount > 1_000_000
++        format_amount = format_btc if is_btc else format_sats
++        selected_menu_num = self.run_screen(
++            "psbt_math_screen",
++            title=_("Transaction Math"),
++            button_data=[ButtonOption("Review recipients" if tx.destinations else "Next")],
++            denomination="btc" if is_btc else "sats",
++            num_recipients=len(tx.destinations),
++            amounts={
++                "input": format_amount(tx.input_amount),
++                "spend": format_amount(tx.spend_amount),
++                "fee": str(tx.fee) if is_btc else format_sats(tx.fee),
++                "change": format_amount(tx.change_amount),
++            },
++            labels={
++                "inputs": ngettext("input", "inputs", len(tx.tx.vin)),
++                "recipients": ngettext("recipient", "recipients", len(tx.destinations)),
++                "fee": _("fee"),
++                "change": _("{} change").format(_("btc") if is_btc else _("sats")),
++            },
++        )
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++        if tx.destinations:
++            return Destination(P2MRAddressDetailsView, view_args=dict(address_num=0))
++        return Destination(P2MRChangeDetailsView, view_args=dict(change_num=0))
++
++
++
++class P2MRAddressDetailsView(View):
++    def __init__(self, address_num):
++        super().__init__()
++        self.address_num = address_num
++
++
++    def run(self):
++        from seedsigner.gui.lvgl_config import btc_amount_from_sats
++        tx = self.controller.psbt_parser
++        address, amount = tx.destinations[self.address_num]
++        is_last = self.address_num == len(tx.destinations) - 1
++
++        title = _("Will Send")
++        if len(tx.destinations) > 1:
++            title += f" (#{self.address_num + 1})"
++
++        selected_menu_num = self.run_screen(
++            "psbt_address_details_screen",
++            title=title,
++            button_data=[ButtonOption("Next" if is_last else "Next recipient")],
++            address=address,
++            network=self.settings.get_value(SettingsConstants.SETTING__NETWORK),
++            btc_amount=btc_amount_from_sats(amount),
++        )
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++        if not is_last:
++            return Destination(P2MRAddressDetailsView, view_args=dict(address_num=self.address_num + 1))
++        if tx.change:
++            return Destination(P2MRChangeDetailsView, view_args=dict(change_num=0))
++        return Destination(P2MRFinalizeView)
++
++
++
++class P2MRChangeDetailsView(View):
++    """
++    P2MRTransaction counts an output as change only if its script equals the one derived from
++    the seed, so there is nothing left to verify here.
++    """
++    def __init__(self, change_num):
++        super().__init__()
++        self.change_num = change_num
++
++
++    def run(self):
++        from p2mr.wallet import BRANCH__CHANGE
++        from seedsigner.gui.lvgl_config import btc_amount_from_sats
++        tx = self.controller.psbt_parser
++        address, amount = tx.change[self.change_num]
++        address_type = _("change address") if address.branch == BRANCH__CHANGE else _("receive address")
++        network = self.settings.get_value(SettingsConstants.SETTING__NETWORK)
++        selected_menu_num = self.run_screen(
++            "psbt_change_details_screen",
++            title=_("Your Change") if tx.destinations else _("Self-Transfer"),
++            button_data=[ButtonOption("Next")],
++            address=address.encode(SettingsConstants.map_network_to_embit(network)),
++            network=network,
++            btc_amount=btc_amount_from_sats(amount),
++            # As in PSBTChangeDetailsView
++            address_type_label=f"{address_type} {_('#')}{address.index}",
++            is_verified=True,
++            verified_text=_("Address verified!"),
++        )
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++        if self.change_num < len(tx.change) - 1:
++            return Destination(P2MRChangeDetailsView, view_args=dict(change_num=self.change_num + 1))
++        return Destination(P2MRFinalizeView)
++
++
++
++class P2MRFinalizeView(View):
++    """
++    The final approval, with one button for each signature type that the psbt allows. A
++    coordinator that has settled on a type includes only that type's script.
++    """
++    APPROVE = ButtonOption("Approve transaction")
++    SIGN_SHRINCS = ButtonOption("Sign with SHRINCS")
++    SIGN_P521 = ButtonOption("Sign with P-521")
++
++    def run(self):
++        from p2mr.wallet import SIGNATURE_TYPE__SHRINCS
++        tx = self.controller.psbt_parser
++        types = tx.signature_types
++
++        if len(types) == 1:
++            button_data = [self.APPROVE]
++            # TRANSLATOR_NOTE: Inserts the name of a signature scheme (e.g. "P-521 signature")
++            text = _("{} signature").format(signature_type_name(types[0])) + "\n" + format_fee_rate(tx, types[0])
++        else:
++            button_data = [self.SIGN_SHRINCS if t == SIGNATURE_TYPE__SHRINCS else self.SIGN_P521 for t in types]
++            # TRANSLATOR_NOTE: Inserts a fee rate and a signature scheme (e.g. "1.0 sat/vB with P-521")
++            text = "\n".join([_("{} with {}").format(format_fee_rate(tx, t), signature_type_name(t)) for t in types])
++
++        selected_menu_num = self.run_status_screen(
++            status_type=StatusType.CUSTOM,
++            icon=SeedSignerIconConstants.SIGN,
++            icon_color=GUIConstants.INFO_COLOR,
++            title=_("Sign Transaction"),
++            text=text,
++            button_data=button_data,
++        )
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++
++        signature_type = types[selected_menu_num]
++        if tx.is_fee_too_low(signature_type):
++            return Destination(P2MRLowFeeView, view_args=dict(signature_type=signature_type))
++        return Destination(P2MRSignView, view_args=dict(signature_type=signature_type))
++
++
++
++class P2MRLowFeeView(View):
++    GO_BACK = ButtonOption("Go back")
++    SIGN_ANYWAY = ButtonOption("Sign anyway")
++
++    def __init__(self, signature_type):
++        super().__init__()
++        self.signature_type = signature_type
++
++
++    def run(self):
++        button_data = [self.GO_BACK, self.SIGN_ANYWAY]
++        selected_menu_num = self.run_status_screen(
++            status_type=StatusType.WARNING,
++            title=_("Low Fee"),
++            # TRANSLATOR_NOTE: Inserts the name of a signature scheme (e.g. "Too low for SHRINCS")
++            status_headline=_("Too low for {}").format(signature_type_name(self.signature_type)),
++            text=_("It pays only {}. Nodes will not relay the transaction.").format(
++                format_fee_rate(self.controller.psbt_parser, self.signature_type)
++            ),
++            button_data=button_data,
++        )
++        if selected_menu_num == RET_CODE__BACK_BUTTON or button_data[selected_menu_num] == self.GO_BACK:
++            return Destination(BackStackView)
++        return Destination(P2MRSignView, view_args=dict(signature_type=self.signature_type), skip_current_view=True)
++
++
++
++class P2MRSignView(View):
++    """Signs, showing progress. Has no Screen of its own, so it's always a redirect."""
++    def __init__(self, signature_type):
++        super().__init__()
++        self.signature_type = signature_type
++
++
++    def run(self):
++        from p2mr.wallet import SIGNATURE_TYPE__SHRINCS
++        from seedsigner.gui.lvgl_screen_runner import run_loading_screen, set_loading_screen_progress
++        from seedsigner.views.psbt_views import PSBTSignedQRDisplayView
++
++        shown = 0
++
++        def show_progress(permille):
++            # With several inputs, a percent of the whole takes several calls
++            nonlocal shown
++            if permille // 10 > shown:
++                shown = permille // 10
++                set_loading_screen_progress(shown)
++
++        # P-521 is quick, and its signer does not report progress
++        has_progress = self.signature_type == SIGNATURE_TYPE__SHRINCS
++        # TRANSLATOR_NOTE: Inserts the name of a signature scheme (e.g. "Signing with SHRINCS...")
++        text = _("Signing with {}...").format(signature_type_name(self.signature_type))
++        run_loading_screen(text, progress=0 if has_progress else None)
++        self.controller.psbt = self.controller.psbt_parser.sign(self.signature_type, show_progress)
++        return Destination(PSBTSignedQRDisplayView, clear_history=True)
++
++
++
++class P2MRWrongSeedView(View):
++    SELECT_DIFF_SEED = ButtonOption("Select different seed")
++
++    def run(self):
++        selected_menu_num = self.run_status_screen(
++            status_type=StatusType.WARNING,
++            status_headline=_("Wrong seed"),
++            text=_("This transaction does not spend from this seed's P2MR wallet."),
++            button_data=[self.SELECT_DIFF_SEED],
++        )
++        self.controller.psbt_seed = None
++        if selected_menu_num == RET_CODE__BACK_BUTTON:
++            return Destination(BackStackView)
++        return Destination(P2MRSelectSeedView, clear_history=True)
++
++
++
++class P2MRErrorView(View):
++    def __init__(self, error):
++        super().__init__()
++        self.error = error
++
++
++    def run(self):
++        if self.error == "suspicious":
++            status_type = StatusType.DIRE_WARNING
++            headline = _("Suspicious Transaction")
++            text = _("It contains a spending script that does not belong to your wallet.")
++        elif self.error == "change":
++            status_type = StatusType.DIRE_WARNING
++            headline = _("Suspicious Transaction")
++            text = _("Its change goes to an address that does not belong to your wallet.")
++        elif self.error == "mainnet":
++            status_type = StatusType.WARNING
++            headline = _("Test network only")
++            text = _("Change the Bitcoin network in Settings to sign P2MR transactions.")
++        else:
++            status_type = StatusType.WARNING
++            headline = _("Unsupported Transaction")
++            text = _("This P2MR transaction is incomplete or uses unsupported options.")
++
++        self.run_status_screen(
++            status_type=status_type,
++            status_headline=headline,
++            text=text,
++            show_back_button=False,
++            button_data=[ButtonOption("Back to Main Menu")],
++        )
++        return Destination(MainMenuView, clear_history=True)
+diff --git a/src/seedsigner/views/scan_views.py b/src/seedsigner/views/scan_views.py
+index e5fa1d9f..7ad1ce2b 100644
+--- a/src/seedsigner/views/scan_views.py
++++ b/src/seedsigner/views/scan_views.py
+@@ -108,6 +108,10 @@ class ScanView(View):
+                 psbt = self.decoder.get_psbt()
+                 self.controller.psbt = psbt
+                 self.controller.psbt_parser = None
++
++                from seedsigner.views.p2mr_views import P2MRSelectSeedView, is_p2mr_psbt
++                if is_p2mr_psbt(psbt):
++                    return Destination(P2MRSelectSeedView, skip_current_view=True)
+                 return Destination(PSBTSelectSeedView, skip_current_view=True)
+ 
+             elif self.decoder.is_settings:
+diff --git a/src/seedsigner/views/seed_views.py b/src/seedsigner/views/seed_views.py
+index 4a5b2d74..d8611818 100644
+--- a/src/seedsigner/views/seed_views.py
++++ b/src/seedsigner/views/seed_views.py
+@@ -561,6 +561,7 @@ class SeedElectrumMnemonicStartView(View):
+ class SeedOptionsView(View):
+     SCAN_PSBT = ButtonOption("Scan transaction", SeedSignerIconConstants.QRCODE)
+     EXPORT_XPUB = ButtonOption("Export xpub")
++    P2MR_WALLET = ButtonOption("P2MR wallet", right_icon_name=SeedSignerIconConstants.CHEVRON_RIGHT)
+     EXPLORER = ButtonOption("Address explorer")
+     SIGN_MESSAGE = ButtonOption("Sign message")
+     BACKUP = ButtonOption("Backup seed", right_icon_name=SeedSignerIconConstants.CHEVRON_RIGHT)
+@@ -593,7 +594,15 @@ class SeedOptionsView(View):
+             self.controller.sign_message_data["seed"] = self.seed
+             return Destination(SeedSignMessageConfirmMessageView, skip_current_view=True)
+ 
+-        if self.controller.psbt:
++        from seedsigner.views.p2mr_views import is_p2mr_available, is_p2mr_psbt
++        if self.controller.psbt and is_p2mr_psbt(self.controller.psbt):
++            if self.controller.resume_main_flow == Controller.FLOW__PSBT:
++                from seedsigner.views.p2mr_views import P2MROverviewView
++                self.controller.resume_main_flow = None
++                self.controller.psbt_seed = self.seed
++                return Destination(P2MROverviewView, skip_current_view=True)
++
++        elif self.controller.psbt:
+             from seedsigner.models.psbt_parser import PSBTParser
+             if PSBTParser.has_matching_input_fingerprint(self.controller.psbt, self.seed, network=self.settings.get_value(SettingsConstants.SETTING__NETWORK)):
+                 if self.controller.resume_main_flow and self.controller.resume_main_flow == Controller.FLOW__PSBT:
+@@ -608,6 +617,9 @@ class SeedOptionsView(View):
+         
+         button_data.append(self.EXPORT_XPUB)
+ 
++        if is_p2mr_available(self.settings):
++            button_data.append(self.P2MR_WALLET)
++
+         button_data.append(self.EXPLORER)
+         button_data.append(self.BACKUP)
+ 
+@@ -643,6 +655,10 @@ class SeedOptionsView(View):
+         elif button_data[selected_menu_num] == self.EXPORT_XPUB:
+             return Destination(SeedExportXpubSigTypeView, view_args=dict(seed=self.seed))
+ 
++        elif button_data[selected_menu_num] == self.P2MR_WALLET:
++            from seedsigner.views.p2mr_views import P2MRWalletView
++            return Destination(P2MRWalletView, view_args=dict(seed=self.seed))
++
+         elif button_data[selected_menu_num] == self.EXPLORER:
+             self.controller.resume_main_flow = Controller.FLOW__ADDRESS_EXPLORER
+             return Destination(SeedExportXpubScriptTypeView, view_args=dict(seed=self.seed, sig_type=SettingsConstants.SINGLE_SIG))
+diff --git a/tests/base.py b/tests/base.py
+index bfd6088d..91db416d 100644
+--- a/tests/base.py
++++ b/tests/base.py
+@@ -45,6 +45,7 @@ class BaseTest:
+ 
+         # Mock out the loading screen so it can't spawn. View classes must import locally!
+         patch('seedsigner.gui.lvgl_screen_runner.run_loading_screen').start()
++        patch('seedsigner.gui.lvgl_screen_runner.set_loading_screen_progress').start()
+ 
+         # Controller.start() renders OpeningSplashView before the main loop. The flow
+         # harness globally patches View.run_screen, so a real OpeningSplashView would
+diff --git a/tests/test_flows_p2mr.py b/tests/test_flows_p2mr.py
+new file mode 100644
+index 00000000..583a9a87
+--- /dev/null
++++ b/tests/test_flows_p2mr.py
+@@ -0,0 +1,341 @@
++"""PROTOTYPE: P2MR flows. Needs the prototype's `p2mr` package and its desktop library."""
++import pytest
++
++pytest.importorskip("p2mr")
++
++from base import FlowTest, FlowStep
++from embit.psbt import PSBT
++from embit.script import Script
++from embit.transaction import Transaction, TransactionInput, TransactionOutput
++
++from p2mr import native, transaction
++from p2mr.wallet import BRANCH__CHANGE, BRANCH__RECEIVE, SIGNATURE_TYPE__P521, SIGNATURE_TYPE__SHRINCS, P2MRWallet
++from seedsigner.models.seed import Seed
++from seedsigner.models.settings import SettingsConstants
++from seedsigner.views import p2mr_views, psbt_views, scan_views, seed_views
++from seedsigner.views.view import MainMenuView, OptionDisabledView, RET_CODE__BACK_BUTTON
++
++MNEMONIC = ["abandon"] * 11 + ["about"]
++OTHER_MNEMONIC = ["zoo"] * 11 + ["wrong"]
++SHRINCS, P521 = 0, 1  # indexes into P2MRAddress.leaves
++
++
++
++class TestP2MRFlows(FlowTest):
++    def setup_method(self):
++        super().setup_method()
++        self.seed = Seed(MNEMONIC)
++        self.wallet = P2MRWallet(self.seed.seed_bytes)
++        self.address = self.wallet.get(BRANCH__RECEIVE, 0)
++
++
++    def load_seed(self, mnemonic=None):
++        self.controller.storage.set_pending_seed(Seed(mnemonic or MNEMONIC))
++        self.controller.storage.finalize_pending_seed()
++
++
++    def make_psbt(self, fee=1605, leaves=(SHRINCS, P521), change=((BRANCH__CHANGE, 0),)):
++        """change has the (branch, index) of each address that gets an equal part of it."""
++        vout = [TransactionOutput(150_000 if change else 200_000 - fee, Script(b"\x00\x14" + b"\x07" * 20))]
++        for number in change:
++            vout.append(TransactionOutput((50_000 - fee) // len(change), self.wallet.get(*number).script_pubkey))
++        psbt = PSBT(Transaction(version=2, vin=[TransactionInput(b"\x01" * 32, 0)], vout=vout, locktime=0))
++        psbt.inputs[0].witness_utxo = TransactionOutput(200_000, self.address.script_pubkey)
++        psbt.inputs[0].unknown = dict(
++            (transaction.PSBT_LEAF_SCRIPT_PREFIX + self.address.leaves[i].control_block, self.address.leaves[i].script)
++            for i in leaves
++        )
++        for output, (branch, index) in zip(psbt.outputs[1:], change):
++            output.unknown = {transaction.PSBT_ADDRESS_NUMBER: bytes([branch]) + index.to_bytes(4, "little")}
++        return psbt
++
++
++    def scan(self, psbt):
++        """Stands in for the camera: base64 reaches the same routing as an animated QR."""
++        from binascii import b2a_base64
++        return lambda view: view.decoder.add_data(b2a_base64(psbt.serialize()).decode().strip())
++
++
++    def review_steps(self):
++        return [
++            FlowStep(p2mr_views.P2MROverviewView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRMathView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRAddressDetailsView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRChangeDetailsView, screen_return_value=0),
++        ]
++
++
++    def assert_signed(self, psbt, leaf_index):
++        """The signed psbt is gone from the Controller by the end, so this runs before that."""
++        leaf = self.address.leaves[leaf_index]
++        msg = transaction.P2MRTransaction(psbt, self.wallet, "test").sighash(0, leaf.signature_type)
++
++        def check(view):
++            (key, sig), = self.controller.psbt.inputs[0].unknown.items()
++            assert key == transaction.PSBT_SIGNATURE_PREFIX + leaf.key + leaf.hash
++            if leaf.signature_type == SIGNATURE_TYPE__SHRINCS:
++                assert native.shrincs_verify(self.address.shrincs_pubkey, msg, sig[:-1], b"")
++            else:
++                assert native.p521_verify(self.address.p521_pubkey, msg, sig)
++            self.checked = True
++        return check
++
++
++    def test_on_by_default(self):
++        """The experimental build needs no setup. The other tests here rely on it too."""
++        assert p2mr_views.is_p2mr_available(self.settings)
++
++
++    def test_one_type_offered(self):
++        for leaf_index, fee in ((SHRINCS, 1605), (P521, 198)):
++            self.setup_method()
++            self.load_seed()
++            psbt = self.make_psbt(fee=fee, leaves=(leaf_index,))
++            self.checked = False
++            self.run_sequence(
++                [
++                    FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                    FlowStep(scan_views.ScanView, before_run=self.scan(psbt)),
++                    FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++                ]
++                + self.review_steps()
++                + [
++                    FlowStep(p2mr_views.P2MRFinalizeView, button_data_selection=p2mr_views.P2MRFinalizeView.APPROVE),
++                    FlowStep(p2mr_views.P2MRSignView, is_redirect=True),
++                    FlowStep(psbt_views.PSBTSignedQRDisplayView, before_run=self.assert_signed(psbt, leaf_index)),
++                    FlowStep(MainMenuView),
++                ]
++            )
++            assert self.checked
++
++
++    def test_both_types_offered(self):
++        for leaf_index, button in (
++            (SHRINCS, p2mr_views.P2MRFinalizeView.SIGN_SHRINCS),
++            (P521, p2mr_views.P2MRFinalizeView.SIGN_P521),
++        ):
++            self.setup_method()
++            self.load_seed()
++            psbt = self.make_psbt()
++            self.checked = False
++            self.run_sequence(
++                [
++                    FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                    FlowStep(scan_views.ScanView, before_run=self.scan(psbt)),
++                    FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++                ]
++                + self.review_steps()
++                + [
++                    FlowStep(p2mr_views.P2MRFinalizeView, button_data_selection=button),
++                    FlowStep(p2mr_views.P2MRSignView, is_redirect=True),
++                    FlowStep(psbt_views.PSBTSignedQRDisplayView, before_run=self.assert_signed(psbt, leaf_index)),
++                    FlowStep(MainMenuView),
++                ]
++            )
++            assert self.checked
++
++
++    def test_signing_progress(self):
++        """A progress bar for SHRINCS, one percent at a time. P-521 is too quick for one."""
++        from seedsigner.gui import lvgl_screen_runner
++        for button, text, start, updates in (
++            (p2mr_views.P2MRFinalizeView.SIGN_SHRINCS, "Signing with SHRINCS...", 0, list(range(1, 101))),
++            (p2mr_views.P2MRFinalizeView.SIGN_P521, "Signing with P-521...", None, []),
++        ):
++            self.setup_method()
++            self.load_seed()
++            lvgl_screen_runner.set_loading_screen_progress.reset_mock()
++            self.run_sequence(
++                [
++                    FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                    FlowStep(scan_views.ScanView, before_run=self.scan(self.make_psbt())),
++                    FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++                ]
++                + self.review_steps()
++                + [
++                    FlowStep(p2mr_views.P2MRFinalizeView, button_data_selection=button),
++                    FlowStep(p2mr_views.P2MRSignView, is_redirect=True),
++                    FlowStep(psbt_views.PSBTSignedQRDisplayView),
++                ]
++            )
++            lvgl_screen_runner.run_loading_screen.assert_called_with(text, progress=start)
++            assert [c.args[0] for c in lvgl_screen_runner.set_loading_screen_progress.call_args_list] == updates
++
++
++    def test_change_screens(self):
++        """One for each change output, with the kind and number of its address."""
++        self.load_seed()
++        labels = []
++
++        def record(view):
++            run_screen = view.run_screen
++
++            def recorder(name, **kwargs):
++                labels.append((kwargs["address_type_label"], kwargs["address"]))
++                return run_screen(name, **kwargs)
++            view.run_screen = recorder
++
++        numbers = ((BRANCH__CHANGE, 7), (BRANCH__RECEIVE, 0))
++        self.run_sequence(
++            [
++                FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                FlowStep(scan_views.ScanView, before_run=self.scan(self.make_psbt(change=numbers))),
++                FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++            ]
++            + self.review_steps()[:-1]
++            + [
++                FlowStep(p2mr_views.P2MRChangeDetailsView, before_run=record, screen_return_value=0),
++                FlowStep(p2mr_views.P2MRChangeDetailsView, before_run=record, screen_return_value=0),
++                FlowStep(p2mr_views.P2MRFinalizeView),
++            ]
++        )
++        assert labels == [
++            ("change address #7", self.wallet.get(*numbers[0]).encode("test")),
++            ("receive address #0", self.address.encode("test")),
++        ]
++
++
++    def test_loading_screen_only_for_new_keys(self):
++        from seedsigner.gui import lvgl_screen_runner
++        self.load_seed()
++        seed = self.controller.storage.seeds[0]
++        lvgl_screen_runner.run_loading_screen.reset_mock()
++        for _ in range(2):
++            p2mr_views.get_wallet(seed).export()
++            lvgl_screen_runner.run_loading_screen.assert_called_once_with("Deriving keys...")
++
++
++    def test_low_fee_warning(self):
++        """A fee that P-521 could use, but too low for SHRINCS."""
++        self.load_seed()
++        Finalize, LowFee = p2mr_views.P2MRFinalizeView, p2mr_views.P2MRLowFeeView
++        self.run_sequence(
++            [
++                FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                FlowStep(scan_views.ScanView, before_run=self.scan(self.make_psbt(fee=150))),
++                FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++            ]
++            + self.review_steps()
++            + [
++                FlowStep(Finalize, button_data_selection=Finalize.SIGN_SHRINCS),
++                FlowStep(LowFee, button_data_selection=LowFee.GO_BACK),
++                FlowStep(Finalize, button_data_selection=Finalize.SIGN_P521),
++                FlowStep(p2mr_views.P2MRSignView, is_redirect=True),
++                FlowStep(psbt_views.PSBTSignedQRDisplayView),
++            ]
++        )
++
++
++    def test_seed_loaded_after_the_scan(self):
++        def scan_seed(view):
++            view.decoder.add_data("0000" * 11 + "0003")
++
++        self.run_sequence([
++            FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++            FlowStep(scan_views.ScanView, before_run=self.scan(self.make_psbt())),
++            FlowStep(p2mr_views.P2MRSelectSeedView, button_data_selection=p2mr_views.P2MRSelectSeedView.SCAN_SEED),
++            FlowStep(scan_views.ScanSeedQRView, before_run=scan_seed),
++            FlowStep(seed_views.SeedFinalizeView, button_data_selection=seed_views.SeedFinalizeView.FINALIZE),
++            FlowStep(seed_views.SeedOptionsView, is_redirect=True),
++            FlowStep(p2mr_views.P2MROverviewView),
++        ])
++
++
++    def test_scan_from_the_seeds_own_menu(self):
++        self.load_seed()
++        self.run_sequence([
++            FlowStep(MainMenuView, button_data_selection=MainMenuView.SEEDS),
++            FlowStep(seed_views.SeedsMenuView, screen_return_value=0),
++            FlowStep(seed_views.SeedOptionsView, button_data_selection=seed_views.SeedOptionsView.SCAN_PSBT),
++            FlowStep(scan_views.ScanPSBTView, before_run=self.scan(self.make_psbt(change=()))),
++            FlowStep(p2mr_views.P2MRSelectSeedView, is_redirect=True),
++            FlowStep(p2mr_views.P2MROverviewView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRNoChangeWarningView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRMathView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRAddressDetailsView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRFinalizeView),
++        ])
++
++
++    def test_wrong_seed(self):
++        self.load_seed(OTHER_MNEMONIC)
++        self.load_seed()
++        self.run_sequence([
++            FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++            FlowStep(scan_views.ScanView, before_run=self.scan(self.make_psbt())),
++            FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MROverviewView, is_redirect=True),
++            FlowStep(p2mr_views.P2MRWrongSeedView, screen_return_value=0),
++            FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=1),
++            FlowStep(p2mr_views.P2MROverviewView),
++        ])
++
++
++    def test_refusals(self):
++        psbt = self.make_psbt()
++        other = P2MRWallet(Seed(OTHER_MNEMONIC).seed_bytes).get(BRANCH__RECEIVE, 0)
++        key = transaction.PSBT_LEAF_SCRIPT_PREFIX + self.address.leaves[0].control_block
++        psbt.inputs[0].unknown[key] = other.leaves[0].script
++        false_change = self.make_psbt()
++        false_change.outputs[1].script_pubkey = other.script_pubkey
++        op_return = self.make_psbt()
++        op_return.outputs[0].script_pubkey = Script(b"\x6a\x02hi")
++
++        for bad_psbt, error in ((psbt, "suspicious"), (false_change, "change"), (op_return, "unsupported")):
++            self.setup_method()
++            self.load_seed()
++
++            def check(view):
++                assert view.error == error
++
++            self.run_sequence([
++                FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                FlowStep(scan_views.ScanView, before_run=self.scan(bad_psbt)),
++                FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++                FlowStep(p2mr_views.P2MROverviewView, is_redirect=True),
++                FlowStep(p2mr_views.P2MRErrorView, before_run=check, screen_return_value=0),
++                FlowStep(MainMenuView),
++            ])
++
++
++    def test_disabled_or_on_mainnet(self):
++        psbt = self.make_psbt()
++        self.settings.set_value(SettingsConstants.SETTING__P2MR, SettingsConstants.OPTION__DISABLED)
++        self.run_sequence([
++            FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++            FlowStep(scan_views.ScanView, before_run=self.scan(psbt)),
++            FlowStep(p2mr_views.P2MRSelectSeedView, is_redirect=True),
++            FlowStep(OptionDisabledView),
++        ])
++        self.settings.set_value(SettingsConstants.SETTING__P2MR, SettingsConstants.OPTION__ENABLED)
++        self.settings.set_value(SettingsConstants.SETTING__NETWORK, SettingsConstants.MAINNET)
++        self.run_sequence([
++            FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++            FlowStep(scan_views.ScanView, before_run=self.scan(psbt)),
++            FlowStep(p2mr_views.P2MRSelectSeedView, is_redirect=True),
++            FlowStep(p2mr_views.P2MRErrorView),
++        ])
++
++
++    def test_wallet_export(self):
++        self.load_seed()
++        Options, Wallet = seed_views.SeedOptionsView, p2mr_views.P2MRWalletView
++        self.run_sequence([
++            FlowStep(MainMenuView, button_data_selection=MainMenuView.SEEDS),
++            FlowStep(seed_views.SeedsMenuView, screen_return_value=0),
++            FlowStep(Options, button_data_selection=Options.P2MR_WALLET),
++            FlowStep(Wallet, button_data_selection=Wallet.EXPORT),
++            FlowStep(p2mr_views.P2MRExportWalletView),
++            FlowStep(Wallet, button_data_selection=Wallet.ADDRESS),
++            FlowStep(p2mr_views.P2MRAddressView, screen_return_value=0),
++            FlowStep(Wallet, screen_return_value=RET_CODE__BACK_BUTTON),
++            FlowStep(Options),
++        ])
++
++
++    def test_fee_rate_format(self):
++        for fee, expected in ((1605, "1.0 sat/vB"), (150, "0.09 sat/vB"), (3210, "2.0 sat/vB")):
++            tx = transaction.P2MRTransaction(self.make_psbt(fee=fee), self.wallet, "test")
++            assert p2mr_views.format_fee_rate(tx, SIGNATURE_TYPE__SHRINCS) == expected
++        tx = transaction.P2MRTransaction(self.make_psbt(), self.wallet, "test")
++        assert p2mr_views.format_fee_rate(tx, SIGNATURE_TYPE__P521) == "8.6 sat/vB"
+diff --git a/tests/test_flows_seed.py b/tests/test_flows_seed.py
+index 6ebdf12e..9f89f363 100644
+--- a/tests/test_flows_seed.py
++++ b/tests/test_flows_seed.py
+@@ -591,6 +591,7 @@ class TestSeedEntryBackFlows(FlowTest):
+         from seedsigner.controller import Controller
+         from seedsigner.models.settings import SettingsConstants
+ 
++        self.settings.set_value(SettingsConstants.SETTING__NETWORK, SettingsConstants.MAINNET)
+         self.settings.set_value(SettingsConstants.SETTING__MESSAGE_SIGNING, SettingsConstants.OPTION__ENABLED)
+ 
+         def load_signmessage_into_decoder(view):
+@@ -659,6 +660,7 @@ class TestMessageSigningFlows(FlowTest):
+         Should scan a `signmessage` QR and complete the message review, address review,
+         and signing flow.
+         """
++        self.settings.set_value(SettingsConstants.SETTING__NETWORK, SettingsConstants.MAINNET)
+         # Ensure message signing is enabled
+         self.settings.set_value(SettingsConstants.SETTING__MESSAGE_SIGNING, SettingsConstants.OPTION__ENABLED)
+ 

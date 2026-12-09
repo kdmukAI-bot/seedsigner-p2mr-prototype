@@ -1,0 +1,348 @@
+import { ready, UrPsbtEncoder, qrEncode } from './lib/ssqr.js';
+import { Scanner, PsbtCollector } from './scanner.js';
+import { randomAddress } from './address.js';
+import { Wallet, newKey, savedKey, forget } from './wallet.js';
+import { claim } from './faucet.js';
+import * as explorer from './explorer.js';
+import { NETWORK, FAUCET } from './config.js';
+
+const $ = (id) => document.getElementById(id);
+const show = (id, visible = true) => { $(id).hidden = !visible; };
+const sats = (n) => `${n.toLocaleString('en-US')} sats`;
+const NAMES = { shrincs: 'SHRINCS', p521: 'P-521' };
+const FRAMES_PER_SECOND = 5;
+const QUIET_ZONE = 4;
+
+let key = null;           // the test key, if this page made one
+let wallet = null;
+let madeUp = null;        // the last random recipient
+let unsigned = null;      // the psbt on display
+let payment = null;       // what the page asked for when it was made
+let final = null;         // the signed transaction
+let animation = null;
+let confirmation = null;  // the timer that waits for a block
+
+function fail(error) {
+  $('error').textContent = error.message;
+  show('error');
+  $('error').scrollIntoView({ block: 'nearest' });
+}
+
+/* Runs an action from a button, which shows `busy` and ignores presses until it's done. */
+function onClick(id, busy, action) {
+  const button = $(id);
+  button.addEventListener('click', async () => {
+    const label = button.textContent;
+    show('error', false);
+    button.disabled = true;
+    if (busy) button.textContent = busy;
+    try {
+      await action();
+    } catch (error) {
+      fail(error);
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  });
+}
+
+/* ---------- Camera ---------- */
+
+/* Opens the camera until onText returns a value, and resolves to it (null if canceled). */
+async function scan(title, onText) {
+  if (!navigator.mediaDevices) throw new Error('This browser has no camera access here. Open the page with https://');
+  $('camera-title').textContent = title;
+  $('camera-note').textContent = 'Fill the square with the QR code.';
+  show('camera-progress', false);
+  const dialog = $('camera');
+  dialog.showModal();
+  let scanner;
+  try {
+    return await new Promise((resolve, reject) => {
+      $('camera-cancel').onclick = () => resolve(null);
+      dialog.oncancel = () => resolve(null);
+      scanner = new Scanner(dialog.querySelector('video'), (text) => {
+        const result = onText(text);
+        if (result) resolve(result);
+        return Boolean(result);
+      });
+      scanner.start().catch((error) => reject(
+        error.name === 'NotAllowedError' ? new Error('The browser was not allowed to use the camera.')
+          : new Error(`The camera did not start: ${error.message}`)));
+    });
+  } finally {
+    scanner.stop();
+    dialog.close();
+  }
+}
+
+/* ---------- Wallet ---------- */
+
+/* Shows the sections that fit the key and the wallet, either of which may be null. */
+async function showWallet(newWallet, newestKey) {
+  wallet = newWallet;
+  key = newestKey;
+  if (key) {
+    await ready();
+    draw($('key-qr'), key.seed_qr);
+    $('words').textContent = key.words;
+  }
+  $('address').textContent = wallet ? wallet.address : '';
+  $('faucet').href = wallet ? `${FAUCET}/?address=${wallet.address}` : FAUCET;
+  $('balance').textContent = 'Balance not checked yet';
+  $('connect-title').textContent = key ? 'Then export its wallet' : 'Step by step';
+  stopSigning();
+  show('pending', false);
+  show('faucet-note', false);
+  show('quick', !wallet && !key);
+  show('key', Boolean(key));
+  show('connect', !wallet);
+  show('make-key', !key);
+  show('wallet', Boolean(wallet));
+  show('send', Boolean(wallet));
+  show('start-over', Boolean(wallet || key));
+}
+
+async function loadWallet(text) {
+  const opened = await Wallet.open(text, key);
+  await showWallet(opened, opened.key);
+  await refresh();
+}
+
+async function refresh() {
+  const status = await wallet.refresh();
+  if (!$('fee-rate').value) $('fee-rate').value = await explorer.feeRate();
+  $('balance').textContent = sats(status.sats);
+  $('pending').textContent = `${sats(status.pending)} of that is waiting for a block.`;
+  show('pending', status.pending > 0);
+  return status;
+}
+
+onClick('scan-wallet', null, async () => {
+  const exported = await scan('Scan the wallet', (text) => {
+    if (text.startsWith('P2MR:')) return text;
+    $('camera-note').textContent = 'That QR code is not a P2MR wallet.';
+    return null;
+  });
+  if (exported) await loadWallet(exported);
+});
+onClick('load-wallet', 'Loading...', () => loadWallet($('wallet-text').value));
+onClick('refresh', 'Checking...', refresh);
+onClick('claim', 'Asking the faucet...', getCoins);
+onClick('make-key', 'Making a key...', async () => showWallet(null, await newKey()));
+onClick('start-over', null, async () => {
+  forget();
+  await showWallet(null, null);
+  scrollTo({ top: 0 });
+});
+
+async function getCoins() {
+  const before = (await refresh()).sats;
+  $('pending').textContent = 'Asking the faucet for test coins...';
+  show('pending');
+  try {
+    await claim(wallet.address);
+  } catch (error) {
+    show('pending', false);
+    show('faucet-note');
+    throw error;
+  }
+  for (let attempt = 0; attempt < 15; attempt++) {
+    if ((await refresh()).sats > before) return;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error('The faucet sent the coins, but the explorer does not show them yet. Check the balance in a minute.');
+}
+
+/* ---------- Quick start ---------- */
+
+/* Straight to signing: the visitor can load the key while the page gets the coins. The
+ * payment's form stays out of the way unless something goes wrong.
+ */
+onClick('start-quick', 'Making a key...', async () => {
+  const made = await newKey();
+  await showWallet(await Wallet.open(made.wallet, made), made);
+  show('send', false);
+  try {
+    await getCoins();
+    document.querySelector('input[value=either]').checked = true;
+    await createTransaction();
+  } catch (error) {
+    show('send');
+    throw error;
+  }
+});
+
+/* ---------- Send ---------- */
+
+const recipient = () => $('recipient').value.replace(/\s/g, '');
+
+/* A QR code still on display pays the previous recipient, so it goes away. */
+function recipientChanged() {
+  show('random-note', recipient() === madeUp);
+  if (!$('sign').hidden) stopSigning();
+}
+
+function newRecipient() {
+  madeUp = randomAddress(NETWORK);
+  $('recipient').value = madeUp;
+  recipientChanged();
+}
+
+$('new-address').addEventListener('click', newRecipient);
+$('recipient').addEventListener('input', recipientChanged);
+
+async function createTransaction() {
+  stopSigning();
+  if (!wallet.isCurrent) await refresh();
+  payment = {
+    address: recipient(),
+    sats: $('sats').valueAsNumber,
+    feeRate: $('fee-rate').valueAsNumber,
+    signature: document.querySelector('input[name=signature]:checked').value,
+  };
+  const { psbt, fee, change } = await wallet.create(payment);
+  unsigned = psbt;
+  payment.change = change;
+  await animate(fee);
+  show('sign');
+  show('edit', $('send').hidden);
+}
+
+onClick('create', 'Creating...', async () => {
+  await createTransaction();
+  $('sign').scrollIntoView({ behavior: 'smooth' });
+});
+onClick('edit', null, async () => {
+  show('send');
+  show('edit', false);
+  $('send').scrollIntoView({ behavior: 'smooth' });
+});
+
+/* ---------- Sign ---------- */
+
+function stopSigning() {
+  clearInterval(animation);
+  clearInterval(confirmation);
+  animation = null;
+  unsigned = null;
+  show('sign', false);
+  show('finish', false);
+}
+
+/* Draws a QR code with room for `modules`, so that an animation keeps its size. */
+function draw(canvas, text, modules = 0) {
+  const { m, bits } = qrEncode(text);
+  const side = Math.max(m, modules) + 2 * QUIET_ZONE;
+  const scale = Math.ceil(900 / side);
+  if (canvas.width !== side * scale) canvas.width = canvas.height = side * scale;
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = '#000';
+  const offset = (side - m) >> 1;
+  for (let y = 0; y < m; y++) {
+    for (let x = 0; x < m; x++) {
+      const i = y * m + x;
+      if ((bits[i >> 3] >> (7 - (i & 7))) & 1) context.fillRect((x + offset) * scale, (y + offset) * scale, scale, scale);
+    }
+  }
+  return m;
+}
+
+async function animate(fee) {
+  await ready();
+  clearInterval(animation);
+  const encoder = new UrPsbtEncoder(unsigned, Number($('density').value));
+  let modules = 0;
+  const next = () => { modules = Math.max(modules, draw($('qr'), encoder.next(), modules)); };
+  next();
+  const frames = encoder.isSinglePart ? 'one QR code' : `${encoder.seqLen} QR codes, repeating`;
+  if (fee !== undefined) animate.fee = fee;
+  $('unsigned-note').textContent = `Fee ${sats(animate.fee)}. ${unsigned.length} bytes in ${frames}.`;
+  if (!encoder.isSinglePart) animation = setInterval(next, 1000 / FRAMES_PER_SECOND);
+}
+
+$('density').addEventListener('input', () => animate());
+
+onClick('scan-signed', null, async () => {
+  await ready();
+  const collector = new PsbtCollector();
+  const signed = await scan('Scan the signed transaction', (text) => {
+    if (!/^ur:crypto-psbt\//i.test(text)) {
+      $('camera-note').textContent = 'That QR code is not a signed transaction.';
+      return null;
+    }
+    const psbt = collector.add(text);
+    const { received, expected } = collector.progress;
+    if (expected) {
+      show('camera-progress');
+      $('camera-progress').value = received / expected;
+      $('camera-note').textContent = `${received} of ${expected} parts. Hold it steady.`;
+    }
+    return psbt;
+  });
+  if (!signed) return;
+
+  final = await wallet.finalize(unsigned, signed);
+  clearInterval(animation);
+  show('sign', false);
+  // Until the broadcast, the explorer's page waits for the transaction to appear
+  const link = document.createElement('a');
+  Object.assign(link, {
+    href: explorer.transactionPage(final.txid), textContent: final.txid, target: '_blank', rel: 'noopener noreferrer',
+  });
+  const rows = {
+    Recipient: payment.address,
+    Amount: sats(payment.sats),
+    Change: payment.change.sats ? `${sats(payment.change.sats)} to change address #${payment.change.index}` : 'None',
+    Fee: `${sats(final.fee)} (${(final.fee / final.vsize).toFixed(2)} sat/vB)`,
+    Size: `${final.vsize.toLocaleString('en-US')} vB`,
+    Signature: [...new Set(final.signatures)].map((name) => NAMES[name]).join(' and '),
+    Transaction: link,
+  };
+  $('summary').replaceChildren(...Object.entries(rows).flatMap(([name, value]) => {
+    const term = document.createElement('dt');
+    const detail = document.createElement('dd');
+    term.textContent = name;
+    detail.append(value);
+    return [term, detail];
+  }));
+  show('broadcast');
+  show('sent', false);
+  show('finish');
+  $('finish').scrollIntoView({ behavior: 'smooth' });
+});
+
+/* ---------- Broadcast ---------- */
+
+onClick('broadcast', 'Sending...', async () => {
+  const { txid } = final;
+  await wallet.broadcast(final);
+  if (recipient() === madeUp) newRecipient();
+  show('send');
+  show('broadcast', false);
+  $('sent').textContent = 'Sent. Blocks come every 2 to 3 minutes, but a busy network can take longer.';
+  show('sent');
+  await refresh();
+  const timer = confirmation = setInterval(async () => {
+    try {
+      if (!(await explorer.isConfirmed(txid)) || timer !== confirmation) return;
+      clearInterval(timer);
+      $('sent').textContent = 'Confirmed in a block.';
+      await refresh();
+    } catch {
+      // It asks again next time
+    }
+  }, 20000);
+});
+
+/* ---------- Start ---------- */
+
+newRecipient();
+(async () => {
+  const saved = await savedKey();
+  const opened = await Wallet.reopen(saved);
+  await showWallet(opened, opened ? opened.key : saved);
+})().catch(fail);

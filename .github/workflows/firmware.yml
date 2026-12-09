@@ -1,0 +1,43 @@
+name: ESP32-P4 firmware
+
+# Builds the firmware for the Waveshare ESP32-P4 Touch LCD 4.3 (chip revision v3.x) with the
+# same scripts as a local build. The run's page has the result to download, as an artifact.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BUILDER: ${{ github.workspace }}/build/builder
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: Get seedsigner-micropython-builder
+        run: mkdir -p build && scripts/fetch_builder.sh
+
+      # A cache is never overwritten, so every run saves a new one and starts from the latest
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
+
+      - name: Build the firmware
+        run: scripts/build_firmware.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: p2mr-firmware-waveshare-esp32-p4-touch-lcd-43
+          path: build/firmware/dist/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43
+          if-no-files-found: error

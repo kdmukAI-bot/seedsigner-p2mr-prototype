@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src data:; connect-src 'self' https://mempool.shrincsnet.com https://mcp.shrincsnet.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P2MR wallet</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<main>
+  <header>
+    <h1>P2MR wallet</h1>
+    <p>Try post-quantum signing on a SeedSigner with the <a href="https://github.com/kdmukAI-bot/seedsigner-p2mr-prototype">experimental P2MR firmware</a>, and test coins on SHRINCSnet.</p>
+  </header>
+
+  <section id="quick" hidden>
+    <h2>Quick start</h2>
+    <p>This page makes a test key, gets test coins, and prepares a transaction. You scan the key and the transaction with the SeedSigner, and sign.</p>
+    <button id="start-quick" class="main">Start</button>
+  </section>
+
+  <section id="key" hidden>
+    <h2>Test key</h2>
+    <p>To load this key, choose Scan on the SeedSigner and point it at this code.</p>
+    <canvas id="key-qr" class="qr"></canvas>
+    <details>
+      <summary>Show the words</summary>
+      <p id="words" class="code"></p>
+    </details>
+    <p class="note">Use it only for test coins. This browser keeps a copy until you start over.</p>
+  </section>
+
+  <section id="connect" hidden>
+    <h2 id="connect-title">Step by step</h2>
+    <p>On the SeedSigner, open a seed, then P2MR wallet, then Export wallet. This page gets only its public keys.</p>
+    <div class="row">
+      <button id="scan-wallet" class="main">Scan the wallet QR code</button>
+      <button id="make-key">Make a test key first</button>
+    </div>
+    <details id="paste">
+      <summary>Paste the wallet instead</summary>
+      <textarea id="wallet-text" rows="5" spellcheck="false" aria-label="Exported wallet" placeholder="P2MR:..."></textarea>
+      <button id="load-wallet">Use this wallet</button>
+    </details>
+  </section>
+
+  <section id="wallet" hidden>
+    <h2>Wallet</h2>
+    <p id="balance" class="balance"></p>
+    <p id="pending" class="note" hidden></p>
+    <p class="label">Receive address</p>
+    <p id="address" class="code"></p>
+    <div class="row">
+      <button id="refresh">Check balance</button>
+      <button id="claim">Get test coins</button>
+    </div>
+    <p id="faucet-note" class="note" hidden>You can also ask on <a id="faucet" target="_blank" rel="noopener noreferrer">the faucet's own page</a>, then check the balance here.</p>
+  </section>
+
+  <section id="send" hidden>
+    <h2>Send</h2>
+    <label for="recipient">Recipient</label>
+    <div class="field">
+      <textarea id="recipient" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      <button id="new-address" aria-label="New random address" title="New random address">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6M20 3.5v5.1h-5.1"/></svg>
+      </button>
+    </div>
+    <p id="random-note" class="note">A random address. Nobody has its keys, so coins sent to it are lost.</p>
+    <div class="pair">
+      <div>
+        <label for="sats">Amount (sats)</label>
+        <input id="sats" type="number" inputmode="numeric" min="330" step="1" value="50000">
+      </div>
+      <div>
+        <label for="fee-rate">Fee rate (sat/vB)</label>
+        <input id="fee-rate" type="number" inputmode="numeric" min="1" max="1000" step="1">
+      </div>
+    </div>
+    <fieldset>
+      <legend>Signature</legend>
+      <label><input type="radio" name="signature" value="shrincs" checked> <span><b>SHRINCS</b> Post-quantum. Large: about 1,600 vB with one input.</span></label>
+      <label><input type="radio" name="signature" value="p521"> <span><b>P-521</b> Elliptic curve. Small: about 200 vB with one input.</span></label>
+      <label><input type="radio" name="signature" value="either"> <span><b>Choose on the SeedSigner</b> The fee is set for SHRINCS.</span></label>
+    </fieldset>
+    <button id="create" class="main">Create the transaction</button>
+  </section>
+
+  <section id="sign" hidden>
+    <h2>Sign</h2>
+    <p>On the SeedSigner, choose Scan and point it at this code.</p>
+    <canvas id="qr" class="qr"></canvas>
+    <p id="unsigned-note" class="note"></p>
+    <label for="density">QR density</label>
+    <input id="density" type="range" min="40" max="300" step="20" value="120">
+    <div class="row">
+      <button id="scan-signed" class="main">Scan the signed transaction</button>
+      <button id="edit">Change the payment</button>
+    </div>
+  </section>
+
+  <section id="finish" hidden>
+    <h2>Broadcast</h2>
+    <dl id="summary"></dl>
+    <button id="broadcast" class="main">Broadcast the transaction</button>
+    <p id="sent" class="note" hidden></p>
+  </section>
+
+  <p id="error" role="alert" hidden></p>
+  <button id="start-over" hidden>Start over</button>
+  <footer class="note">
+    <p>This page has no server of its own. Your browser asks SHRINCSnet about your balance and for test coins, so SHRINCSnet sees the wallet's addresses and your IP address. Test keys are made in your browser and never leave it.</p>
+  </footer>
+</main>
+
+<dialog id="camera">
+  <h2 id="camera-title"></h2>
+  <div class="finder"><video playsinline muted></video></div>
+  <progress id="camera-progress" max="1" value="0"></progress>
+  <p id="camera-note" class="note"></p>
+  <button id="camera-cancel">Cancel</button>
+</dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,245 @@
+"""
+Reviews and signs a psbt that spends from a P2MRWallet.
+
+The psbt says which of the wallet's addresses each input and change output uses. The device
+derives that address from the seed and rebuilds its whole script tree. Nothing the psbt says
+about keys or scripts is trusted: it has to equal what the wallet expects. The signature hash
+commits to the amount and script of every input (as BIP-341 does), so a lie about either one
+makes the signature invalid rather than hiding a fee.
+"""
+import os
+
+from embit import compact, hashes
+from embit.psbt import PSBT
+
+from p2mr.wallet import (
+    BRANCH__CHANGE,
+    BRANCH__RECEIVE,
+    KEY_TYPE__SHRINCS,
+    SIGNATURE_TYPE__P521,
+    SIGNATURE_TYPE__SHRINCS,
+    p2mr_address,
+)
+
+SIGHASH_DEFAULT = 0x00
+SIGHASH_ALL = 0x01
+
+# BIP-371 has no field for a control block without an internal key, so SHRINCSnet's
+# software carries leaves and signatures in proprietary fields with the prefix "p2mr".
+PSBT_LEAF_SCRIPT_PREFIX = b"\xfc\x04p2mr\x00"  # + control block -> leaf script
+PSBT_SIGNATURE_PREFIX = b"\xfc\x04p2mr\x01"  # + public key + leaf hash -> signature
+
+# PROTOTYPE FIELD, on inputs and change outputs: the number of the wallet's address, in the
+# place of a BIP-32 path. One byte for the branch, then the index in 4 bytes, little-endian.
+PSBT_ADDRESS_NUMBER = b"\xfc\x0aseedsigner\x00"
+
+# The size of each signature as it goes in the witness
+WITNESS_SIGNATURE_SIZE = {
+    SIGNATURE_TYPE__SHRINCS: 5778,  # its hash type byte is mandatory
+    SIGNATURE_TYPE__P521: 132,
+}
+
+# Bitcoin Core's default minimum, in sats per 1000 vbytes. Nodes don't relay anything
+# lower.
+MIN_RELAY_FEE_RATE = 100
+
+
+class P2MRError(Exception):
+    """Base for the reasons to refuse a psbt."""
+
+
+class P2MRNotOurInputError(P2MRError):
+    """An input spends from some other address. Probably the wrong seed."""
+
+
+class P2MRNotOurChangeError(P2MRError):
+    """The psbt says an output is change, but the address isn't ours. Treat as an attack."""
+
+
+class P2MRMissingAmountError(P2MRError):
+    """An input doesn't include the output that it spends."""
+
+
+class P2MRUnexpectedLeafError(P2MRError):
+    """The psbt supplies a spending script that is not one of ours. Treat as an attack."""
+
+
+class P2MRUnsupportedSighashError(P2MRError):
+    """The psbt asks for a signature that doesn't commit to the whole transaction."""
+
+
+class P2MRNegativeFeeError(P2MRError):
+    """The outputs are worth more than the inputs."""
+
+
+class P2MRNoSignatureTypeError(P2MRError):
+    """No one signature type is offered on every input."""
+
+
+def p2mr_sighash(tx, input_index, amounts, script_pubkeys, leaf_hash, key_version, hash_type):
+    """
+    BIP-342's signature hash for a script path spend that commits to everything
+    (SIGHASH_DEFAULT or SIGHASH_ALL). In the PQC leaf version, key_version is the type of the
+    key. embit's sighash_taproot() always has a key_version of zero.
+    """
+    h = hashes.tagged_hash_init("TapSighash", b"\x00")
+    h.update(bytes([hash_type]))
+    h.update(tx.version.to_bytes(4, "little"))
+    h.update(tx.locktime.to_bytes(4, "little"))
+    h.update(tx.hash_prevouts())
+    h.update(tx.hash_amounts(amounts))
+    h.update(tx.hash_script_pubkeys(script_pubkeys))
+    h.update(tx.hash_sequence())
+    h.update(tx.hash_outputs())
+    h.update(b"\x02")  # a script path spend with no annex
+    h.update(input_index.to_bytes(4, "little"))
+    h.update(leaf_hash)
+    h.update(bytes([key_version]))
+    h.update(b"\xff\xff\xff\xff")  # no OP_CODESEPARATOR
+    return h.digest()
+
+
+def address_number(scope):
+    """The (branch, index) that a psbt input or output claims, or None."""
+    value = scope.unknown.get(PSBT_ADDRESS_NUMBER)
+    if value is None:
+        return None
+    if len(value) != 5 or value[0] not in (BRANCH__RECEIVE, BRANCH__CHANGE):
+        raise P2MRError("Malformed address number")
+    return value[0], int.from_bytes(value[1:], "little")
+
+
+class P2MRTransaction:
+    def __init__(self, psbt, wallet, network="signet"):
+        self.psbt = psbt
+        self.wallet = wallet
+        self.tx = psbt.tx
+
+        self._verify_inputs()
+        self.input_amount = sum(self._amounts)
+
+        # Everything below is what the review screens show
+        self.change = []  # (P2MRAddress, amount)
+        self.destinations = []  # (address as text, amount)
+        self.has_scripts_without_address = False
+        for i, out in enumerate(psbt.outputs):
+            ours = self._verify_output(i, out)
+            if ours:
+                self.change.append((ours, out.value))
+            else:
+                try:
+                    address = p2mr_address(out.script_pubkey, network)
+                except ValueError:
+                    # OP_RETURN, for one
+                    address = "script " + out.script_pubkey.data.hex()
+                    self.has_scripts_without_address = True
+                self.destinations.append((address, out.value))
+        self.change_amount = sum(amount for _, amount in self.change)
+        self.spend_amount = sum(amount for _, amount in self.destinations)
+        self.fee = self.input_amount - self.change_amount - self.spend_amount
+        if self.fee < 0:
+            raise P2MRNegativeFeeError()
+
+    def _verify_inputs(self):
+        self._addresses = []  # the P2MRAddress that each input spends from
+        self._amounts = []
+        offered = None
+        for i, inp in enumerate(self.psbt.inputs):
+            utxo = inp.witness_utxo
+            if utxo is None:
+                raise P2MRMissingAmountError(f"Input {i}")
+            # Other coordinators know of only one address
+            address = self.wallet.get(*(address_number(inp) or (BRANCH__RECEIVE, 0)))
+            if utxo.script_pubkey != address.script_pubkey:
+                raise P2MRNotOurInputError(f"Input {i}")
+            if inp.sighash_type not in (None, SIGHASH_DEFAULT, SIGHASH_ALL):
+                raise P2MRUnsupportedSighashError(f"Input {i}")
+            self._addresses.append(address)
+            self._amounts.append(utxo.value)
+
+            on_this_input = self._offered_signature_types(i, inp, address)
+            offered = on_this_input if offered is None else [t for t in offered if t in on_this_input]
+
+        # In the wallet's order. A coordinator that offers one leaf has made the choice;
+        # if it offers both, the user has to.
+        self.signature_types = offered or []
+        if not self.signature_types:
+            raise P2MRNoSignatureTypeError()
+
+    def _verify_output(self, i, out):
+        """The P2MRAddress that the output pays, or None if it's not change."""
+        number = address_number(out)
+        if number is None:
+            return self.wallet.find(out.script_pubkey)
+        address = self.wallet.get(*number)
+        if out.script_pubkey != address.script_pubkey:
+            raise P2MRNotOurChangeError(f"Output {i}")
+        return address
+
+    def _offered_signature_types(self, i, inp, address):
+        ours = dict((leaf.control_block, leaf) for leaf in address.leaves)
+        offered = []
+        for key, script in inp.unknown.items():
+            if not key.startswith(PSBT_LEAF_SCRIPT_PREFIX):
+                continue
+            leaf = ours.get(key[len(PSBT_LEAF_SCRIPT_PREFIX):])
+            if leaf is None or leaf.script != script:
+                raise P2MRUnexpectedLeafError(f"Input {i}")
+            offered.append(leaf.signature_type)
+        return [leaf.signature_type for leaf in address.leaves if leaf.signature_type in offered]
+
+    def vsize(self, signature_type):
+        """The size of the finished transaction, which the signature type mostly decides."""
+        leaf = self._addresses[0].leaf(signature_type)  # the same size for every address
+        stack = (WITNESS_SIGNATURE_SIZE[signature_type], len(leaf.script), len(leaf.control_block))
+        witness = 1 + sum(len(compact.to_bytes(size)) + size for size in stack)
+        weight = 4 * len(self.tx.serialize()) + 2 + witness * len(self.tx.vin)
+        return (weight + 3) // 4
+
+    def fee_rate(self, signature_type):
+        """In sats per vbyte."""
+        return self.fee / self.vsize(signature_type)
+
+    def is_fee_too_low(self, signature_type):
+        """
+        Whether nodes would refuse to relay the transaction. This is what happens to a fee
+        meant for a P-521 signature when the user signs with SHRINCS instead.
+        """
+        return self.fee * 1000 < MIN_RELAY_FEE_RATE * self.vsize(signature_type)
+
+    def sighash(self, input_index, signature_type):
+        is_shrincs = signature_type == SIGNATURE_TYPE__SHRINCS
+        return p2mr_sighash(
+            self.tx,
+            input_index,
+            self._amounts,
+            [address.script_pubkey for address in self._addresses],
+            self._addresses[input_index].leaf(signature_type).hash,
+            KEY_TYPE__SHRINCS if is_shrincs else 0,
+            SIGHASH_ALL if is_shrincs else SIGHASH_DEFAULT,
+        )
+
+    def sign(self, signature_type, progress=None):
+        """
+        Signs every input. Returns a new psbt with the signatures and nothing else that the
+        coordinator already has, to keep the QR code small.
+
+        progress is called with a value from 0 to 1000 across all of the inputs.
+        """
+        if signature_type not in self.signature_types:
+            raise P2MRNoSignatureTypeError(signature_type)
+        count = len(self.tx.vin)
+        signed = PSBT(self.tx)
+        for i, address in enumerate(self._addresses):
+            on_progress = None
+            if progress:
+                on_progress = lambda permille, i=i: progress((1000 * i + permille) // count)  # noqa: E731
+            sig = address.sign(signature_type, self.sighash(i, signature_type), os.urandom(32), on_progress)
+            if signature_type == SIGNATURE_TYPE__SHRINCS:
+                sig += bytes([SIGHASH_ALL])
+
+            leaf = address.leaf(signature_type)
+            # embit gives every new input the same default dict, so assign a new one
+            # rather than add to it
+            signed.inputs[i].unknown = {PSBT_SIGNATURE_PREFIX + leaf.key + leaf.hash: sig}
+        return signed

@@ -1,0 +1,249 @@
+diff --git a/bindings/micropython.cmake b/bindings/micropython.cmake
+index e97fbad..102d1b9 100644
+--- a/bindings/micropython.cmake
++++ b/bindings/micropython.cmake
+@@ -22,6 +22,8 @@ target_sources(usermod_dm INTERFACE
+     # A frozen hashlib.py merges these into the extensible built-in `hashlib`. The
+     # mbedtls math lives in __idf_esp-hashlib-ext (linked below).
+     ${CMAKE_CURRENT_LIST_DIR}/modhashlibext.c
++    # PROTOTYPE: SHRINCS and P-521 signing (module `p2mr_signer`). The same split.
++    ${CMAKE_CURRENT_LIST_DIR}/../deps/esp-p2mr-signer/mpy/modp2mr_signer.c
+ )
+ 
+ target_include_directories(usermod_dm INTERFACE
+@@ -39,6 +41,7 @@ target_include_directories(usermod_dm INTERFACE
+     # hashlib-ext plain-C API only (modhashlibext.c does #include "hashlib_ext.h");
+     # the mbedtls headers stay inside the __idf_esp-hashlib-ext component.
+     ${CMAKE_CURRENT_LIST_DIR}/../deps/esp-hashlib-ext
++    ${CMAKE_CURRENT_LIST_DIR}/../deps/esp-p2mr-signer
+ )
+ 
+ # Link bindings against ESP-IDF component libs instead of compiling component C++
+@@ -55,6 +58,7 @@ target_link_libraries(usermod_dm INTERFACE
+     # hashlib-ext: mbedtls-backed SHA-512 + PBKDF2 (plain-C lib; mbedtls stays
+     # inside this component, out of the usermod QSTR-scan — same split as cUR/secp).
+     __idf_esp-hashlib-ext
++    __idf_esp-p2mr-signer
+ )
+ 
+ target_link_libraries(usermod INTERFACE usermod_dm)
+diff --git a/bindings/modseedsigner_bindings.c b/bindings/modseedsigner_bindings.c
+index b3ddefd..ef52f6c 100644
+--- a/bindings/modseedsigner_bindings.c
++++ b/bindings/modseedsigner_bindings.c
+@@ -362,6 +362,14 @@ static mp_obj_t mp_seedsigner_lvgl_loading_spinner_screen(size_t n_args, const m
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(seedsigner_lvgl_loading_spinner_screen_obj, 0, 1, mp_seedsigner_lvgl_loading_spinner_screen);
+ 
++// loading_spinner_set_progress(percent: int) -> None. Advance the progress bar on the live
++// loading screen. Does nothing unless one is showing that was built with "progress".
++static mp_obj_t mp_seedsigner_lvgl_loading_spinner_set_progress(mp_obj_t percent_obj) {
++    dm_loading_spinner_set_progress(mp_obj_get_int(percent_obj));
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(seedsigner_lvgl_loading_spinner_set_progress_obj, mp_seedsigner_lvgl_loading_spinner_set_progress);
++
+ static mp_obj_t mp_seedsigner_lvgl_qr_display_screen(size_t n_args, const mp_obj_t *args) {
+     // Static or animated QR. A static QR is fully described by the cfg; an animated
+     // QR is host-driven -- after this call Python pushes each frame via
+@@ -1044,6 +1052,7 @@ static const mp_rom_map_elem_t seedsigner_lvgl_module_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR_seed_mnemonic_entry_screen), MP_ROM_PTR(&seedsigner_lvgl_seed_mnemonic_entry_screen_obj) },
+     { MP_ROM_QSTR(MP_QSTR_seed_finalize_screen), MP_ROM_PTR(&seedsigner_lvgl_seed_finalize_screen_obj) },
+     { MP_ROM_QSTR(MP_QSTR_loading_spinner_screen), MP_ROM_PTR(&seedsigner_lvgl_loading_spinner_screen_obj) },
++    { MP_ROM_QSTR(MP_QSTR_loading_spinner_set_progress), MP_ROM_PTR(&seedsigner_lvgl_loading_spinner_set_progress_obj) },
+     { MP_ROM_QSTR(MP_QSTR_qr_display_screen), MP_ROM_PTR(&seedsigner_lvgl_qr_display_screen_obj) },
+     { MP_ROM_QSTR(MP_QSTR_qr_display_set_frame), MP_ROM_PTR(&seedsigner_lvgl_qr_display_set_frame_obj) },
+     { MP_ROM_QSTR(MP_QSTR_qr_display_is_tip_active), MP_ROM_PTR(&seedsigner_lvgl_qr_display_is_tip_active_obj) },
+diff --git a/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/manifest.py b/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/manifest.py
+index 8b759eb..3c684b1 100644
+--- a/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/manifest.py
++++ b/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/manifest.py
+@@ -64,6 +64,7 @@ module("seedsigner_lvgl_screens.py", base_path="$(MPY_DIR)/../../../deps/third-p
+ try:
+     package("seedsigner", base_path="$(MPY_DIR)/../../../frozen_app")
+     package("embit", base_path="$(MPY_DIR)/../../../frozen_app")
++    package("p2mr", base_path="$(MPY_DIR)/../../../frozen_app")
+     module("seedsigner_frozen_build.py", base_path="$(MPY_DIR)/../../../frozen_app")
+ except OSError:
+     pass  # frozen_app not staged (e.g. CI) -> build without the frozen app tree
+diff --git a/deps/micropython/mods/patches/0001-esp32-integration-mods.patch b/deps/micropython/mods/patches/0001-esp32-integration-mods.patch
+index b60dd47..38e287e 100644
+--- a/deps/micropython/mods/patches/0001-esp32-integration-mods.patch
++++ b/deps/micropython/mods/patches/0001-esp32-integration-mods.patch
+@@ -869,7 +869,7 @@ index 40188abff..6c1f5d855 100644
+ +# esp-secp256k1 (native libsecp256k1) and esp-hashlib-ext (mbedtls SHA-512 +
+ +# PBKDF2) are the same case: the usermod links __idf_esp-secp256k1 /
+ +# __idf_esp-hashlib-ext post-hoc, so force-include them to get compiled.
+-+list(APPEND IDF_COMPONENTS display_manager camera_scanner camera_entropy cUR esp-secp256k1 esp-hashlib-ext)
+++list(APPEND IDF_COMPONENTS display_manager camera_scanner camera_entropy cUR esp-secp256k1 esp-hashlib-ext esp-p2mr-signer)
+ +
+ +# NOTE: do NOT set EXCLUDE_COMPONENTS here. It is only honored at project
+ +# level before project.cmake is included — the network-strip exclusion lives
+diff --git a/ports/esp32/display_manager/display_manager.cpp b/ports/esp32/display_manager/display_manager.cpp
+index a446d92..75ad4de 100644
+--- a/ports/esp32/display_manager/display_manager.cpp
++++ b/ports/esp32/display_manager/display_manager.cpp
+@@ -322,6 +322,18 @@ extern "C" void dm_qr_display_set_frame(const void *data, size_t len)
+     lvgl_port_unlock();
+ }
+ 
++/* Advance the progress bar of a live loading_spinner_screen. Under the lock for the same reason as
++ * dm_qr_display_set_frame: the render task is drawing the spinner at the same time. */
++extern "C" void dm_loading_spinner_set_progress(int percent)
++{
++    if (!lvgl_port_lock(0)) {
++        ESP_LOGE(TAG, "dm_loading_spinner_set_progress: display lock unavailable");
++        return;
++    }
++    loading_spinner_set_progress(percent);
++    lvgl_port_unlock();
++}
++
+ /* Set the screensaver idle timeout (ms; 0 disables). Called from Python on the
+  * MicroPython task, concurrent with the esp_lvgl_port task — and a 0 here can
+  * dismiss an active saver (loads/deletes screens), so take the LVGL-port lock,
+diff --git a/ports/esp32/display_manager/display_manager.h b/ports/esp32/display_manager/display_manager.h
+index 0496091..6b9dea6 100644
+--- a/ports/esp32/display_manager/display_manager.h
++++ b/ports/esp32/display_manager/display_manager.h
+@@ -20,6 +20,9 @@ const char *run_screen(display_manager_ui_callback_t cb, void *ctx);
+  * lock (the live-push equivalent of run_screen; see the definition). */
+ void dm_qr_display_set_frame(const void *data, size_t len);
+ 
++/* Advance the progress bar of a live loading_spinner_screen, under the LVGL-port lock. */
++void dm_loading_spinner_set_progress(int percent);
++
+ /* Switch the active i18n locale via the shared loader, wrapped in the LVGL-port
+  * lock. `provider` acquires each pack file's bytes — on MicroPython the binding
+  * supplies a provider backed by bytes read off the SD card in Python (the
+diff --git a/scripts/build_firmware.sh b/scripts/build_firmware.sh
+index 6c20aaf..651c2a6 100755
+--- a/scripts/build_firmware.sh
++++ b/scripts/build_firmware.sh
+@@ -119,6 +119,7 @@ MICROPY_EXTRA_DIRS="${MICROPY_EXTRA_DIRS}\;${WORKDIR}/esp-secp256k1"
+ # `esp-hashlib-ext`). The modhashlibext.c binding is compiled in usermod and links
+ # __idf_esp-hashlib-ext; a frozen hashlib.py merges it into the built-in hashlib.
+ MICROPY_EXTRA_DIRS="${MICROPY_EXTRA_DIRS}\;${WORKDIR}/esp-hashlib-ext"
++MICROPY_EXTRA_DIRS="${MICROPY_EXTRA_DIRS}\;${WORKDIR}/esp-p2mr-signer"
+ MICROPY_CMAKE_ARGS="$MICROPY_CMAKE_ARGS -DMICROPY_EXTRA_COMPONENT_DIRS=${MICROPY_EXTRA_DIRS}"
+ MICROPY_CMAKE_ARGS="$MICROPY_CMAKE_ARGS -DSEEDSIGNER_LVGL_SCREENS_DIR=$SCREENS_DIR"
+ 
+diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
+index 332b389..4260d99 100644
+--- a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
++++ b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
+@@ -36,9 +36,13 @@
+ //   text  (string, optional)   localized short status line shown above the
+ //          spinner, supplied by the host view layer (e.g. "Loading...");
+ //          omitted or empty -> no label.
++//   progress  (int 0..100, optional)  adds a progress bar and a percentage below the
++//          spinner, for a task that can tell how far along it is. The host advances them
++//          through loading_spinner_set_progress(). They look like the animated-QR scan's
++//          (camera_preview_overlay.cpp).
+ 
+ #include "screen_scaffold.h"  // parse_optional_screen_json_ctx, load_screen_and_cleanup_previous
+-#include "seedsigner.h"       // loading_spinner_screen decl
++#include "seedsigner.h"       // loading_spinner_screen + loading_spinner_set_progress decls
+ #include "gui_constants.h"    // btc_logo_for_active_profile, COMPONENT_PADDING, TOP_NAV_TITLE_FONT, BACKGROUND_COLOR, BITCOIN_ORANGE, BODY_FONT_COLOR
+ 
+ #include "lvgl.h"             // lv_arc / lv_image / lv_label / lv_timer + per-object style setters
+@@ -67,6 +71,32 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
+ 
+ namespace {
+ 
++// The filled part of the live screen's progress bar and the percentage beside it, or
++// nullptr: what loading_spinner_set_progress() changes. The widget tree owns them.
++lv_obj_t *g_loading_spinner_fill    = nullptr;
++lv_obj_t *g_loading_spinner_percent = nullptr;
++
++// LV_EVENT_DELETE on the fill: forget both, unless a newer loading screen has already
++// registered its own (the next screen is built before this one is torn down).
++void loading_spinner_fill_cleanup_cb(lv_event_t *e) {
++    if (g_loading_spinner_fill != lv_event_get_target_obj(e)) return;
++    g_loading_spinner_fill    = nullptr;
++    g_loading_spinner_percent = nullptr;
++}
++
++// One piece of the progress bar: the track, or the fill inside it.
++lv_obj_t *loading_spinner_make_pill(lv_obj_t *parent, int32_t width, int32_t height, uint32_t color) {
++    lv_obj_t *pill = lv_obj_create(parent);
++    lv_obj_set_size(pill, width, height);
++    lv_obj_remove_flag(pill, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    lv_obj_set_style_pad_all(pill, 0, LV_PART_MAIN);
++    lv_obj_set_style_border_width(pill, 0, LV_PART_MAIN);
++    lv_obj_set_style_radius(pill, height / 2, LV_PART_MAIN);
++    lv_obj_set_style_bg_color(pill, lv_color_hex(color), LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
++    return pill;
++}
++
+ // Spin-driver context — allocated with `new` in the entry point and released with
+ // `delete` in loading_spinner_cleanup_cb (the timer is deleted there too: an
+ // lv_timer is not auto-freed with its objects).
+@@ -138,6 +168,16 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
+ }  // namespace
+ 
+ 
++// Not self-locking, like the rest of this library: the host calls it on the UI thread or
++// under its LVGL lock.
++extern "C" void loading_spinner_set_progress(int percent) {
++    if (!g_loading_spinner_fill) return;
++    percent = LV_CLAMP(0, percent, 100);
++    lv_obj_set_width(g_loading_spinner_fill, lv_pct(percent));
++    lv_label_set_text(g_loading_spinner_percent, (std::to_string(percent) + "%").c_str());
++}
++
++
+ void loading_spinner_screen(void *ctx_json) {
+     // --- Config ---
+ 
+@@ -202,6 +242,35 @@ void loading_spinner_screen(void *ctx_json) {
+         }
+     }
+ 
++    // 5. Optional progress bar and percentage, as far below the spinner as the text is above
++    //    it. The scan's layout: they share the display's short side, inset twice on each end,
++    //    and the bar leaves room for "100%".
++    if (cfg.contains("progress") && cfg["progress"].is_number_integer()) {
++        const int32_t short_side   = LV_MIN(lv_display_get_horizontal_resolution(NULL), screen_height);
++        const int32_t orbit_bottom = (screen_height + logo_size) / 2 + orbit_gap;
++        const int32_t text_middle  = (screen_height - orbit_bottom + lv_font_get_line_height(&TOP_NAV_TITLE_FONT)) / 2;
++        const int32_t thickness    = LIST_ITEM_PADDING;
++
++        const int32_t row_width    = short_side - 4 * EDGE_PADDING;
++        const int32_t row_left     = (lv_display_get_horizontal_resolution(NULL) - row_width) / 2;
++        const int32_t row_middle   = screen_height - text_middle;
++
++        lv_point_t percent_size = {0, 0};
++        lv_text_get_size(&percent_size, "100%", &BUTTON_FONT, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++
++        lv_obj_t *track = loading_spinner_make_pill(screen_root, row_width - percent_size.x - EDGE_PADDING / 2,
++                                                    thickness, (uint32_t)INACTIVE_COLOR);
++        lv_obj_set_pos(track, row_left, row_middle - thickness / 2);
++        g_loading_spinner_fill = loading_spinner_make_pill(track, 0, thickness, (uint32_t)GREEN_INDICATOR_COLOR);
++        lv_obj_add_event_cb(g_loading_spinner_fill, loading_spinner_fill_cleanup_cb, LV_EVENT_DELETE, nullptr);
++
++        g_loading_spinner_percent = lv_label_create(screen_root);
++        lv_obj_set_style_text_font(g_loading_spinner_percent, &BUTTON_FONT, LV_PART_MAIN);
++        lv_obj_set_style_text_color(g_loading_spinner_percent, lv_color_hex(BODY_FONT_COLOR), LV_PART_MAIN);
++        lv_obj_align(g_loading_spinner_percent, LV_ALIGN_TOP_RIGHT, -row_left, row_middle - percent_size.y / 2);
++        loading_spinner_set_progress(cfg["progress"].get<int>());
++    }
++
+     // --- Animation setup ---
+ 
+     // Self-driven spin (see loading_spinner_spin_timer_cb): a clamped wall-clock
+diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h b/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
+index 36a5f50..3c679eb 100644
+--- a/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
++++ b/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
+@@ -91,6 +91,9 @@ void seed_export_xpub_details_screen(void *ctx_json);
+ void seed_review_passphrase_screen(void *ctx_json);
+ void seed_words_screen(void *ctx_json);
+ void loading_spinner_screen(void *ctx_json);
++// Advance the progress bar and percentage on a live loading_spinner_screen (0 to 100), without
++// restarting its spin. Does nothing unless such a screen is active and was built with one.
++void loading_spinner_set_progress(int percent);
+ void qr_display_screen(void *ctx_json);
+ // Zoomed, pannable SeedQR transcription view (parity with Python
+ // SeedTranscribeSeedQRZoomedInScreen). Renders the QR oversized (fat round modules),
