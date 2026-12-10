@@ -29,6 +29,7 @@ sys.path[:0] = [HERE, os.path.join(HERE, "..", "scripts")]
 
 import regtest  # noqa: E402
 from board import from_ur, to_ur  # noqa: E402
+from embit.psbt import PSBT  # noqa: E402
 from embit.wordlists.bip39 import WORDLIST  # noqa: E402
 from serve import ROOT, serve  # noqa: E402
 
@@ -74,6 +75,8 @@ class Explorer:
                 return 400, verdict["reject-reason"]
             return 200, regtest.cli("sendrawtransaction", body)
         if path == "/v1/fees/recommended":
+            if not self.fee_rate:
+                return 503, "No fee rates"
             return 200, json.dumps(dict(fastestFee=self.fee_rate))
         kind, name, what = path.strip("/").split("/")
         if (kind, what) == ("address", "txs"):
@@ -233,12 +236,18 @@ def quick_start(page, camera, explorer, faucet):
     photo(page, "quick-before")
     start = time.time()
     page.click("#start-quick")
+    # The form is there from the start, and what changes while the coins arrive counts
+    page.wait_for_selector("#send:not([hidden])")
+    assert not page.is_visible("#sign") and not page.is_visible("#create")
+    page.click("#advanced summary")
+    page.check("input[value=p521]")
     page.wait_for_selector("#sign:not([hidden])")
     print("   from Start to the transaction's QR code: %.1f s" % (time.time() - start))
-    assert not page.is_visible("#send") and page.is_visible("#edit")
+    assert page.is_visible("#send") and not page.is_visible("#create") and not page.is_visible("#message")
+    assert page.is_checked("input[value=p521]")
+    follow_form(page, lambda: page.check("input[value=either]"))
+    page.click("#advanced summary")
     photo(page, "quick-ready")
-    page.click("#edit")
-    assert page.is_visible("#send") and not page.is_visible("#message")
     page.click("#add-message summary")
     assert "empty boxes" in type_message(page, " Olá, SHRINCSnet \U0001f680 ")
     photo(page, "quick-message")
@@ -248,6 +257,7 @@ def quick_start(page, camera, explorer, faucet):
     sign_and_send(page, camera, "quick", "p521", balance=as_text(left), message="Olá, SHRINCSnet \U0001f680")
     assert page.is_visible("#send") and page.inner_text("#balance") == as_text(left)
     balance = many_payments(page, camera, left)
+    follow_fee_rate(page, explorer)
     explorer.is_slow = False
     find_coins_again(page, balance)
 
@@ -257,7 +267,7 @@ def quick_start(page, camera, explorer, faucet):
     page.click("#start-quick")
     page.wait_for_selector("#error:not([hidden])")
     print("  ", page.inner_text("#error"))
-    assert page.is_visible("#faucet-note") and page.is_visible("#send") and not page.is_visible("#sign")
+    assert page.is_visible("#faucet-note") and page.is_visible("#create") and not page.is_visible("#sign")
     photo(page, "quick-refused")
 
 
@@ -305,18 +315,65 @@ def test_key_step_by_step(page, camera):
     assert page.inner_text("#address") == regtest.signer("address") and page.is_visible("#key")
 
 
-def type_message(page, message, fits=None):
-    """The transaction's QR code follows the message, which stops at 80 bytes."""
+def follow_form(page, change):
+    """The transaction's QR code follows the form. Returns the new psbt."""
     before = read_page_qr(page)
-    page.fill("#message", message)
+    change()
     assert "stale" in page.get_attribute("#qr", "class") and page.is_disabled("#scan-signed")
     until(page, "!document.querySelector('#qr').classList.contains('stale')")
+    assert page.is_enabled("#scan-signed") and not page.is_visible("#create") and not page.is_visible("#error")
+    after = read_page_qr(page)
+    assert after != before
+    return after
+
+
+def outputs_of(psbt):
+    """Returns the sats and the script of each output."""
+    return [(out.value, out.script_pubkey.data) for out in PSBT.parse(psbt).tx.vout]
+
+
+def change_payment(page):
+    """
+    Each field, with the QR code on display. Returns the new recipient, a random one. The rest
+    ends as it was.
+    """
+    paid, sats, rate = (page.input_value(field) for field in ("#recipient", "#sats", "#fee-rate"))
+    psbt = follow_form(page, lambda: page.click("#new-address"))
+    script = bytes.fromhex(regtest.cli("validateaddress", page.input_value("#recipient"))["scriptPubKey"])
+    assert (int(sats), script) in outputs_of(psbt)
+    script = bytes.fromhex(regtest.cli("validateaddress", paid)["scriptPubKey"])
+    assert (int(sats), script) in outputs_of(follow_form(page, lambda: page.fill("#recipient", paid)))
+    assert (12345, script) in outputs_of(follow_form(page, lambda: page.fill("#sats", "12345")))
+    note = page.inner_text("#unsigned-note")
+    follow_form(page, lambda: page.fill("#fee-rate", "7"))
+    assert page.inner_text("#unsigned-note") != note
+    follow_form(page, lambda: page.fill("#fee-rate", rate))
+
+    # A payment that can't be made leaves nothing to scan, and the button to try again
+    for field, value in (("#sats", "5"), ("#sats", "99000000"), ("#recipient", "bcrt1qnonsense")):
+        before = page.input_value(field)
+        page.fill(field, value)
+        position = page.evaluate("scrollY")
+        page.wait_for_selector("#error:not([hidden])")
+        assert "stale" in page.get_attribute("#qr", "class") and page.is_disabled("#scan-signed")
+        assert page.is_visible("#create") and page.evaluate("scrollY") == position
+        print("   %s in the form: %s" % (value, page.inner_text("#error")))
+        page.fill(field, before)
+        until(page, "!document.querySelector('#qr').classList.contains('stale')")
+        assert not page.is_visible("#create") and not page.is_visible("#error")
+    assert (int(sats), script) in outputs_of(follow_form(page, lambda: page.fill("#sats", sats)))
+    follow_form(page, lambda: page.click("#new-address"))
+    return page.input_value("#recipient")
+
+
+def type_message(page, message, fits=None):
+    """The message stops at 80 bytes."""
+    psbt = follow_form(page, lambda: page.fill("#message", message))
     fits = message.strip() if fits is None else fits
-    assert page.input_value("#message").strip() == fits and page.is_enabled("#scan-signed")
+    assert page.input_value("#message").strip() == fits
     note = page.inner_text("#message-note")
     assert note.startswith("%d of 80 bytes." % len(fits.encode()) if fits else "Anyone can read it"), note
-    after = read_page_qr(page)
-    assert after != before and fits.encode() in after
+    assert fits.encode() in psbt
     return note
 
 
@@ -352,6 +409,69 @@ def many_payments(page, camera, left):
     page.reload()
     until(page, "document.querySelector('#balance').textContent === '%s'" % balance)
     return balance
+
+
+def follow_fee_rate(page, explorer):
+    """Each new payment gets the current rate, but a QR code on display and a typed rate stay."""
+    def rate():
+        return int(page.input_value("#fee-rate"))
+
+    def create():
+        page.click("#create")
+        page.wait_for_selector("#sign:not([hidden])")
+        return page.inner_text("#unsigned-note"), read_page_qr(page)
+
+    def check_balance():
+        page.click("#refresh")
+        until(page, "document.querySelector('#refresh').disabled === false")
+
+    print("== fee rates")
+    usual = explorer.fee_rate
+    assert rate() == usual and not page.is_visible("#sign")
+    explorer.fee_rate = 48
+    note, _ = create()
+    assert rate() == 48 and note.startswith("Fee 77,016 sats."), note    # for 1,604.5 vB
+    explorer.fee_rate = 97
+    before = read_page_qr(page)
+    check_balance()
+    assert rate() == 48 and read_page_qr(page) == before
+    # After a reload, the page still knows that nobody typed this rate
+    page.reload()
+    page.wait_for_selector("#sign:not([hidden])")
+    check_balance()
+    assert rate() == 48 and read_page_qr(page) == before
+    # The form has a payment that can't be made, and then one that can: a new one
+    sats = page.input_value("#sats")
+    page.fill("#sats", "5")
+    page.wait_for_selector("#create:not([hidden])")
+    page.click("#create")
+    until(page, "document.querySelector('#sign').hidden && !document.querySelector('#error').hidden")
+    assert rate() == 97
+    page.fill("#sats", sats)
+    explorer.fee_rate = 120
+    check_balance()
+    assert rate() == 120
+    # Without an answer, the last rate has to do
+    explorer.fee_rate = None
+    create()
+    assert rate() == 120
+    explorer.fee_rate = 50
+    page.fill("#fee-rate", "3")
+    until(page, "!document.querySelector('#qr').classList.contains('stale')")
+    page.reload()
+    page.wait_for_selector("#sign:not([hidden])")
+    page.fill("#sats", "5")
+    page.wait_for_selector("#create:not([hidden])")
+    page.click("#create")
+    until(page, "document.querySelector('#sign').hidden && !document.querySelector('#error').hidden")
+    check_balance()
+    assert rate() == 3
+    page.fill("#fee-rate", "")
+    page.fill("#sats", sats)
+    explorer.fee_rate = usual
+    check_balance()
+    assert rate() == usual
+    print("   each new payment follows the explorer, and a typed rate stays")
 
 
 def find_coins_again(page, balance):
@@ -401,8 +521,8 @@ def spend(page, camera, signature, change, choice=None):
         page.locator("#message").press_sequentially(message, delay=20)
         until(page, "!document.querySelector('#qr').classList.contains('stale')")
         # It stays when the payment changes
-        page.click("#create")
-        page.wait_for_selector("#sign:not([hidden])")
+        paid = change_payment(page)
+        assert message.encode() in read_page_qr(page)
         page.reload()
         page.wait_for_selector("#sign:not([hidden])")
         type_message(page, "Typed right after a reload")
@@ -505,12 +625,6 @@ def main():
             until(page, "document.querySelector('#balance').textContent === '898,105 sats'")
 
             assert not problems, problems
-
-            # A new recipient takes away the QR code that pays the old one
-            page.click("#create")
-            page.wait_for_selector("#sign:not([hidden])")
-            page.click("#new-address")
-            assert not page.is_visible("#sign")
 
             # What the page should refuse
             page.fill("#recipient", "bcrt1qnonsense00000000000000000000")

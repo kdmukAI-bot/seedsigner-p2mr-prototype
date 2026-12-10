@@ -13,7 +13,7 @@
 <main>
   <header>
     <h1>P2MR wallet</h1>
-    <p>Try post-quantum signing on a SeedSigner with the <a href="https://github.com/kdmukAI-bot/seedsigner-p2mr-prototype">experimental P2MR firmware</a>, and test coins on SHRINCSnet.</p>
+    <p>Try post-quantum signing on a SeedSigner with the <a href="https://github.com/kdmukAI-bot/seedsigner-p2mr-prototype">experimental P2MR firmware</a>, and test coins on <a href="https://shrincsnet.com/" target="_blank" rel="noopener noreferrer">SHRINCSnet</a>.</p>
   </header>
 
   <section id="quick" hidden>
@@ -78,7 +78,7 @@
       </div>
       <div>
         <label for="fee-rate">Fee rate (sat/vB)</label>
-        <input id="fee-rate" type="number" inputmode="numeric" min="1" max="1000" step="1">
+        <input id="fee-rate" type="number" inputmode="numeric" autocomplete="off" min="1" max="1000" step="1">
       </div>
     </div>
     <details id="add-message">
@@ -107,7 +107,6 @@
     <input id="density" type="range" min="40" max="300" step="20" value="120">
     <div class="row">
       <button id="scan-signed" class="main">Scan the signed transaction</button>
-      <button id="edit">Change payment or add message</button>
     </div>
   </section>
 
@@ -121,7 +120,7 @@
   <p id="error" role="alert" hidden></p>
   <button id="start-over" hidden>Start over</button>
   <footer class="note">
-    <p>This page has no server of its own. Your browser asks SHRINCSnet about your balance and for test coins, so SHRINCSnet sees the wallet's addresses and your IP address. Test keys are made in your browser and never leave it.</p>
+    <p>This page has no server of its own. Your browser asks <a href="https://shrincsnet.com/" target="_blank" rel="noopener noreferrer">SHRINCSnet</a> about your balance and for test coins, so SHRINCSnet sees the wallet's addresses and your IP address. Test keys are made in your browser and never leave it.</p>
   </footer>
 </main>
 

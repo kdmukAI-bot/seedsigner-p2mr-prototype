@@ -19,16 +19,21 @@ let key = null;           // the test key, if this page made one
 let wallet = null;
 let madeUp = null;        // the last random recipient
 let madeUpSats = null;    // and amount
+let suggestedRate = null; // the last fee rate from the explorer
 let unsigned = null;      // the psbt on display
 let payment = null;       // what the page asked for when it was made
 let final = null;         // the signed transaction
 let animation = null;
-let typing = null;        // the timer that waits for a pause in typing the message
+let typing = null;        // the timer that waits for a pause in changing the form
 let confirmation = null;  // the timer that waits for a block
 
-function fail(error) {
+function showError(error) {
   $('error').textContent = error.message;
   show('error');
+}
+
+function fail(error) {
+  showError(error);
   $('error').scrollIntoView({ block: 'nearest' });
 }
 
@@ -117,12 +122,11 @@ async function loadWallet(text) {
 
 async function refresh() {
   const status = await wallet.refresh();
-  if (!$('fee-rate').value) $('fee-rate').value = await explorer.feeRate();
   $('balance').textContent = sats(status.sats);
   $('pending').textContent = `${sats(status.pending)} of that is waiting for a block.`;
   show('pending', status.pending > 0);
   show('incomplete', !status.isComplete);
-  return status;
+  await updateFeeRate();
 }
 
 onClick('scan-wallet', null, async () => {
@@ -172,19 +176,19 @@ async function newTransaction(txid, attempts = 10) {
 
 /* ---------- Quick start ---------- */
 
-/* Straight to signing: the visitor can load the key while the page gets the coins. The
- * payment's form stays out of the way unless something goes wrong.
+/* Straight to signing: the visitor can load the key and change the payment while the page gets
+ * the coins. The button that creates the transaction is needed only if something goes wrong.
  */
 onClick('start-quick', 'Making a key...', async () => {
   const made = await newKey();
   await showWallet(await Wallet.open(made.wallet, made), made);
-  show('send', false);
+  document.querySelector('input[value=either]').checked = true;
+  show('create', false);
   try {
     await getCoins();
-    document.querySelector('input[value=either]').checked = true;
-    await createTransaction();
+    await showTransaction();
   } catch (error) {
-    show('send');
+    show('create');
     throw error;
   }
 });
@@ -193,16 +197,12 @@ onClick('start-quick', 'Making a key...', async () => {
 
 const recipient = () => $('recipient').value.replace(/\s/g, '');
 
-/* A QR code still on display pays the previous recipient, so it goes away. */
-function recipientChanged() {
-  show('random-note', recipient() === madeUp);
-  if (!$('sign').hidden) stopSigning();
-}
+const describeRecipient = () => show('random-note', recipient() === madeUp);
 
 function newRecipient() {
   madeUp = randomAddress(NETWORK);
   $('recipient').value = madeUp;
-  recipientChanged();
+  describeRecipient();
 }
 
 function newAmount() {
@@ -211,8 +211,28 @@ function newAmount() {
   $('sats').value = madeUpSats;
 }
 
-$('new-address').addEventListener('click', newRecipient);
-$('recipient').addEventListener('input', recipientChanged);
+/* Fees can change a lot from one block to the next, so each new payment gets the current rate,
+ * unless the visitor entered another one. A QR code on display keeps the rate that it has.
+ */
+async function updateFeeRate() {
+  const field = $('fee-rate');
+  const mayChange = () => $('sign').hidden && (!field.value || field.valueAsNumber === suggestedRate);
+  if (!mayChange()) return;
+  let rate;
+  try {
+    rate = await explorer.feeRate(field.value ? 5000 : undefined);
+  } catch (error) {
+    if (field.value) return;    // the last one has to do
+    throw error;
+  }
+  if (mayChange()) field.value = suggestedRate = rate;
+}
+
+$('new-address').addEventListener('click', () => {
+  newRecipient();
+  formChanged();
+});
+$('recipient').addEventListener('input', describeRecipient);
 
 const MAX_MESSAGE_BYTES = 80;    // the coordinator's limit too
 /* The characters in the SeedSigner's font */
@@ -242,28 +262,42 @@ $('message').addEventListener('input', () => {
     $('message').value = characters.join('');
   }
   describeMessage();
+});
+
+const readForm = () => ({
+  address: recipient(),
+  sats: $('sats').valueAsNumber,
+  feeRate: $('fee-rate').valueAsNumber,
+  signature: document.querySelector('input[name=signature]:checked').value,
+  message: readMessage(),
+});
+
+/* A QR code on display follows the form, after a pause in typing. An error doesn't scroll the
+ * page, since the visitor may not be done.
+ */
+function formChanged() {
   if ($('sign').hidden) return;
   show('error', false);
   setStale(true);
   clearTimeout(typing);
-  typing = setTimeout(() => showTransaction().catch(fail), 300);
-});
-
-async function createTransaction() {
-  stopSigning();
-  await showTransaction();
-  show('sign');
-  show('edit', $('send').hidden);
+  const timer = typing = setTimeout(async () => {
+    try {
+      await showTransaction();
+    } catch (error) {
+      if (timer !== typing) return;
+      showError(error);
+      show('create');
+    }
+  }, 300);
 }
 
+$('send').addEventListener('input', formChanged);
+
 onClick('create', 'Creating...', async () => {
-  await createTransaction();
+  stopSigning();
+  await updateFeeRate();
+  await showTransaction();
   $('sign').scrollIntoView({ behavior: 'smooth' });
-});
-onClick('edit', null, async () => {
-  show('send');
-  show('edit', false);
-  $('send').scrollIntoView({ behavior: 'smooth' });
 });
 
 /* ---------- Sign ---------- */
@@ -271,27 +305,22 @@ onClick('edit', null, async () => {
 /* Makes the psbt for the payment in the form, and shows its QR code. */
 async function showTransaction() {
   if (!wallet.isCurrent) await refresh();
-  const wanted = {
-    address: recipient(),
-    sats: $('sats').valueAsNumber,
-    feeRate: $('fee-rate').valueAsNumber,
-    signature: document.querySelector('input[name=signature]:checked').value,
-    message: readMessage(),
-  };
+  const wanted = readForm();
   const { psbt, fee, change } = await wallet.create(wanted);
-  if (readMessage() !== wanted.message) return showTransaction();
+  if (JSON.stringify(readForm()) !== JSON.stringify(wanted)) return showTransaction();
   unsigned = psbt;
   payment = { ...wanted, change };
   await animate(fee);
   setStale(false);
-  savePayment(unsigned, { payment, fee, madeUp, madeUpSats });
+  savePayment(unsigned, { payment, fee, madeUp, madeUpSats, suggestedRate });
+  showSigning(true);
 }
 
 /* Puts a payment from before the page was reloaded back in the form and on display. */
 async function resumePayment(saved) {
-  ({ psbt: unsigned, payment, madeUp, madeUpSats } = saved);
+  ({ psbt: unsigned, payment, madeUp, madeUpSats, suggestedRate } = saved);
   $('recipient').value = payment.address;
-  show('random-note', payment.address === madeUp);
+  describeRecipient();
   $('sats').value = payment.sats;
   $('fee-rate').value = payment.feeRate;
   document.querySelector(`input[value=${payment.signature}]`).checked = true;
@@ -301,11 +330,16 @@ async function resumePayment(saved) {
   await animate(saved.fee);
   setStale(false);
   savePayment(unsigned, saved);
-  show('sign');
-  show('edit', false);
+  showSigning(true);
 }
 
-/* While the QR code doesn't have the message as it is now, nobody should scan it. */
+/* With the QR code on display, there is nothing left to create. */
+function showSigning(isSigning) {
+  show('sign', isSigning);
+  show('create', !isSigning);
+}
+
+/* While the QR code doesn't match the form, nobody should scan it. */
 function setStale(isStale) {
   if (isStale) clearInterval(animation);
   $('qr').classList.toggle('stale', isStale);
@@ -316,10 +350,11 @@ function stopSigning() {
   clearInterval(animation);
   clearInterval(confirmation);
   clearTimeout(typing);
+  typing = null;
   animation = null;
   unsigned = null;
   forgetPayment();
-  show('sign', false);
+  showSigning(false);
   show('finish', false);
 }
 
@@ -379,7 +414,7 @@ onClick('scan-signed', null, async () => {
 
   final = await wallet.finalize(unsigned, signed);
   clearInterval(animation);
-  show('sign', false);
+  showSigning(false);
   // Until the broadcast, the explorer's page waits for the transaction to appear
   const link = document.createElement('a');
   Object.assign(link, {
@@ -417,7 +452,6 @@ onClick('broadcast', 'Sending...', async () => {
   if (recipient() === madeUp) newRecipient();
   if ($('sats').valueAsNumber === madeUpSats) newAmount();
   if (readMessage() === payment.message) clearMessage();
-  show('send');
   show('broadcast', false);
   $('sent').textContent = 'Sent. Blocks come every 2 to 3 minutes, but a busy network can take longer.';
   show('sent');

@@ -28,8 +28,9 @@ async function get(path, options) {
 
 export const transactionPage = (txid) => `${EXPLORER}/tx/${txid}`;
 
-/* In sat/vB, for one of the next blocks */
-export const feeRate = async () => Math.ceil(JSON.parse(await get('/v1/fees/recommended')).fastestFee);
+/* In sat/vB, for the next block */
+export const feeRate = async (timeout) => (
+  Math.ceil(JSON.parse(await get('/v1/fees/recommended', { timeout })).fastestFee));
 export const rawTransaction = (txid) => get(`/tx/${txid}/hex`);
 export const isConfirmed = async (txid) => JSON.parse(await get(`/tx/${txid}/status`)).confirmed;
 

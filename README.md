@@ -143,9 +143,13 @@ docker build -f docker/page.Dockerfile --output web/lib .   # makes web/lib/coor
 scripts/web.sh          # serves it here and prints the addresses; `scripts/web.sh stop` ends it
 ```
 
+- **Changes:** the payment can still change while its QR code is on display. The code follows.
+- **Fee rate:** each new payment gets the rate that SHRINCSnet's explorer recommends for the next
+  block, unless you enter another. Once its QR code is on display, the rate changes only if you
+  change it.
 - **Message:** a payment can carry a message of up to 80 bytes in an OP_RETURN output, for anyone
-  to read. Changing it also updates a QR code that is already on the page. The SeedSigner shows it
-  before signing, with empty boxes for emoji and other characters that its font doesn't have.
+  to read. The SeedSigner shows it before signing, with empty boxes for emoji and other characters
+  that its font doesn't have.
 - **Camera:** browsers allow it only over HTTPS. `scripts/web.sh` uses a self-signed
   certificate, so the browser warns about it once. Safari on an iPhone may refuse the camera
   even so.
