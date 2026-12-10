@@ -66,6 +66,26 @@ index 8b759eb..3c684b1 100644
      module("seedsigner_frozen_build.py", base_path="$(MPY_DIR)/../../../frozen_app")
  except OSError:
      pass  # frozen_app not staged (e.g. CI) -> build without the frozen app tree
+diff --git a/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board b/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board
+index 53dcc2e..7cc75bf 100644
+--- a/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board
++++ b/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board
+@@ -157,9 +157,13 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+ # docs/knowledge/esp32-p4-debug-build.md.
+ CONFIG_HEAP_POISONING_NONE=y
+ 
+-# FreeRTOS stack-overflow detection.
++# Stack-overflow detection: the chip's hardware stack guard, which stops a task as soon as
++# its stack pointer leaves its stack, and FreeRTOS's check at each task switch. FreeRTOS's
++# end-of-stack watchpoint stays off: it slows all code on the ESP32-P4 and adds little to
++# the hardware guard.
++CONFIG_ESP_SYSTEM_HW_STACK_GUARD=y
+ CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+-CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y
++CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=n
+ 
+ # Logging: INFO, compiled-in maximum also INFO (NOT verbose).
+ #
 diff --git a/deps/micropython/mods/patches/0001-esp32-integration-mods.patch b/deps/micropython/mods/patches/0001-esp32-integration-mods.patch
 index b60dd47..38e287e 100644
 --- a/deps/micropython/mods/patches/0001-esp32-integration-mods.patch

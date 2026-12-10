@@ -80,14 +80,13 @@ Measured on the Waveshare ESP32-P4 Touch LCD 4.3, in the app:
 
 | Step | Time |
 |---|---|
-| Derive the keys of one address, once for each address | 1.5 seconds |
-| Derive everything in the export | 6 seconds |
-| Sign one input with P-521 | 1.3 seconds |
-| Sign one input with SHRINCS | 6.7 seconds |
+| Derive the keys of one address, once for each address | 1.2 seconds |
+| Derive everything in the export | 5 seconds |
+| Sign one input with P-521 | 1.1 seconds |
+| Sign one input with SHRINCS | 5.5 seconds |
 
-SHRINCS runs on one core and the chip's SHA unit. Our benchmark of the same method takes 4.9
-seconds. It has no display to update, and leaves out a check for stack overflows that
-SeedSigner's firmware has on.
+SHRINCS runs on one core and the chip's SHA unit. Our benchmark of the same method, which
+has no display to update, takes 4.9 seconds.
 
 QR frames for one input, calculated from SeedSigner's density table:
 
