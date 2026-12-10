@@ -200,6 +200,21 @@ def check_random_addresses(page):
     print("   20 random addresses, all different and valid to the node")
 
 
+def as_text(sats):
+    return "{:,} sats".format(sats)
+
+
+def random_amount(page):
+    """The amount in the form, which has to be in range and not the same as any before."""
+    amount = int(page.input_value("#sats"))
+    assert 10_000 <= amount <= 50_000 and amount not in random_amount.seen, (amount, random_amount.seen)
+    random_amount.seen.append(amount)
+    return amount
+
+
+random_amount.seen = []
+
+
 def read_key(page):
     """Reads the test key's SeedQR off the page, and gives the key to the signer."""
     image = Image.open(io.BytesIO(page.locator("#key-qr").screenshot()))
@@ -229,9 +244,10 @@ def quick_start(page, camera, explorer, faucet):
     photo(page, "quick-message")
     read_key(page)
     assert page.inner_text("#address") == regtest.signer("address")
-    sign_and_send(page, camera, "quick", "p521", balance="946,727 sats", message="Olá, SHRINCSnet \U0001f680")
-    assert page.is_visible("#send") and page.inner_text("#balance") == "946,727 sats"
-    balance = many_payments(page, camera)
+    left = 1_000_000 - random_amount(page) - 3273
+    sign_and_send(page, camera, "quick", "p521", balance=as_text(left), message="Olá, SHRINCSnet \U0001f680")
+    assert page.is_visible("#send") and page.inner_text("#balance") == as_text(left)
+    balance = many_payments(page, camera, left)
     explorer.is_slow = False
     find_coins_again(page, balance)
 
@@ -257,17 +273,19 @@ def without_address_lookups(page, camera, explorer):
     assert page.inner_text("#balance") == "1,000,000 sats" and page.is_visible("#incomplete")
     photo(page, "no-lookups")
     read_key(page)
-    sign_and_send(page, camera, "quick", "shrincs", balance="946,791 sats")
+    left = 1_000_000 - random_amount(page) - 3209
+    sign_and_send(page, camera, "quick", "shrincs", balance=as_text(left))
     assert page.is_visible("#incomplete")
     # A reload knows as much, and the next payment spends the change
     page.reload()
-    until(page, "document.querySelector('#balance').textContent === '946,791 sats'")
+    until(page, "document.querySelector('#balance').textContent === '%s'" % as_text(left))
+    left -= random_amount(page) + 3209
     page.click("#create")
     page.wait_for_selector("#sign:not([hidden])")
-    sign_and_send(page, camera, "quick", "p521", change=1, balance="893,582 sats")
+    sign_and_send(page, camera, "quick", "p521", change=1, balance=as_text(left))
     explorer.hangs = False
     page.reload()
-    until(page, "document.querySelector('#balance').textContent === '893,582 sats'")
+    until(page, "document.querySelector('#balance').textContent === '%s'" % as_text(left))
     assert not page.is_visible("#incomplete")
 
 
@@ -316,7 +334,7 @@ def reload_while_signing(page):
     print("   the transaction survives a reload")
 
 
-def many_payments(page, camera):
+def many_payments(page, camera, left):
     """
     A test key never runs out of change addresses, though the signer exports only three. Each
     payment starts before the page has had time to refresh the balance after the last one.
@@ -327,7 +345,8 @@ def many_payments(page, camera):
     for change in range(1, 5):
         page.click("#create")
         page.wait_for_selector("#sign:not([hidden])")
-        balance = "{:,} sats".format(946_727 - change * 50_394)
+        left -= random_amount(page) + 394
+        balance = as_text(left)
         sign_and_send(page, camera, "p521", None, change=change, mined=False, balance=balance if change == 4 else None)
     # The explorer still doesn't list the last payments
     page.reload()
@@ -392,6 +411,7 @@ def spend(page, camera, signature, change, choice=None):
     sign_and_send(page, camera, signature, choice, change=change, message=message)
     # The next payment gets a new random recipient, but one typed in stays.
     assert (page.input_value("#recipient") == paid) == (signature == "p521")
+    assert page.input_value("#sats") == "50000"
     assert paid in page.inner_text("#summary")
 
 

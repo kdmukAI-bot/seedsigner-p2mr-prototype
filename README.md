@@ -134,9 +134,9 @@ serve the `web/` folder.
 - **Step by step:** the SeedSigner exports its wallet, from a seed of its own or from a test key
   that the page made. The page gets only the public keys.
 
-Either way, the page scans the signed transaction, checks it, and broadcasts it. Payments go to a
-random address unless you enter another one. Nobody has the keys to a random address, so those
-coins are lost.
+Either way, the page scans the signed transaction, checks it, and broadcasts it. Payments are for
+a random amount (10,000 to 50,000 sats) and go to a random address, unless you enter others.
+Nobody has the keys to a random address, so those coins are lost.
 
 ```bash
 docker build -f docker/page.Dockerfile --output web/lib .   # makes web/lib/coordinator.wasm

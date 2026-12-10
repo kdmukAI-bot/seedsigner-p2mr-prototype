@@ -12,10 +12,13 @@ const sats = (n) => `${n.toLocaleString('en-US')} sats`;
 const NAMES = { shrincs: 'SHRINCS', p521: 'P-521' };
 const FRAMES_PER_SECOND = 5;
 const QUIET_ZONE = 4;
+// Small enough for a few dozen payments from one faucet claim
+const RANDOM_SATS = { min: 10_000, max: 50_000 };
 
 let key = null;           // the test key, if this page made one
 let wallet = null;
 let madeUp = null;        // the last random recipient
+let madeUpSats = null;    // and amount
 let unsigned = null;      // the psbt on display
 let payment = null;       // what the page asked for when it was made
 let final = null;         // the signed transaction
@@ -202,6 +205,12 @@ function newRecipient() {
   recipientChanged();
 }
 
+function newAmount() {
+  const { min, max } = RANDOM_SATS;
+  madeUpSats = min + Math.floor(Math.random() * (max - min + 1));
+  $('sats').value = madeUpSats;
+}
+
 $('new-address').addEventListener('click', newRecipient);
 $('recipient').addEventListener('input', recipientChanged);
 
@@ -275,12 +284,12 @@ async function showTransaction() {
   payment = { ...wanted, change };
   await animate(fee);
   setStale(false);
-  savePayment(unsigned, { payment, fee, madeUp });
+  savePayment(unsigned, { payment, fee, madeUp, madeUpSats });
 }
 
 /* Puts a payment from before the page was reloaded back in the form and on display. */
 async function resumePayment(saved) {
-  ({ psbt: unsigned, payment, madeUp } = saved);
+  ({ psbt: unsigned, payment, madeUp, madeUpSats } = saved);
   $('recipient').value = payment.address;
   show('random-note', payment.address === madeUp);
   $('sats').value = payment.sats;
@@ -406,6 +415,7 @@ onClick('broadcast', 'Sending...', async () => {
   await wallet.broadcast(final);
   forgetPayment();
   if (recipient() === madeUp) newRecipient();
+  if ($('sats').valueAsNumber === madeUpSats) newAmount();
   if (readMessage() === payment.message) clearMessage();
   show('send');
   show('broadcast', false);
@@ -427,6 +437,7 @@ onClick('broadcast', 'Sending...', async () => {
 /* ---------- Start ---------- */
 
 newRecipient();
+newAmount();
 clearMessage();
 (async () => {
   const saved = await savedKey();
