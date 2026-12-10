@@ -204,7 +204,9 @@ int p2mr_shrincs_verify(const uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE],
     }
     slh_param_t prm;
     get_params(&prm);
+    p2mr_sha256_hold();
     int valid = slh_verify(bound, N + msg_len, sig + 1, sig_len - 1, ctx, ctx_len, pubkey, &prm);
+    p2mr_sha256_release();
     free(bound);
     return valid ? 0 : P2MR_ERR_INVALID_SIGNATURE;
 }

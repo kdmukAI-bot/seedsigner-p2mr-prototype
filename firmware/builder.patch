@@ -129,17 +129,18 @@ index 6c20aaf..651c2a6 100755
  MICROPY_CMAKE_ARGS="$MICROPY_CMAKE_ARGS -DSEEDSIGNER_LVGL_SCREENS_DIR=$SCREENS_DIR"
  
 diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
-index 332b389..4260d99 100644
+index 332b389..cff175c 100644
 --- a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
 +++ b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
-@@ -36,9 +36,13 @@
+@@ -36,9 +36,14 @@
  //   text  (string, optional)   localized short status line shown above the
  //          spinner, supplied by the host view layer (e.g. "Loading...");
  //          omitted or empty -> no label.
-+//   progress  (int 0..100, optional)  adds a progress bar and a percentage below the
-+//          spinner, for a task that can tell how far along it is. The host advances them
-+//          through loading_spinner_set_progress(). They look like the animated-QR scan's
-+//          (camera_preview_overlay.cpp).
++//   progress  (int 0..100, optional)  shows a progress bar and a percentage below the logo
++//          instead of the comet around it, for a task that can tell how far along it is.
++//          The host advances them through loading_spinner_set_progress(). They look like
++//          the animated-QR scan's (camera_preview_overlay.cpp). The comet would only slow
++//          the task down: drawing it takes CPU time all along.
  
  #include "screen_scaffold.h"  // parse_optional_screen_json_ctx, load_screen_and_cleanup_previous
 -#include "seedsigner.h"       // loading_spinner_screen decl
@@ -147,7 +148,7 @@ index 332b389..4260d99 100644
  #include "gui_constants.h"    // btc_logo_for_active_profile, COMPONENT_PADDING, TOP_NAV_TITLE_FONT, BACKGROUND_COLOR, BITCOIN_ORANGE, BODY_FONT_COLOR
  
  #include "lvgl.h"             // lv_arc / lv_image / lv_label / lv_timer + per-object style setters
-@@ -67,6 +71,32 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
+@@ -67,6 +72,32 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
  
  namespace {
  
@@ -180,7 +181,7 @@ index 332b389..4260d99 100644
  // Spin-driver context — allocated with `new` in the entry point and released with
  // `delete` in loading_spinner_cleanup_cb (the timer is deleted there too: an
  // lv_timer is not auto-freed with its objects).
-@@ -138,6 +168,16 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
+@@ -138,6 +169,16 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
  }  // namespace
  
  
@@ -197,14 +198,41 @@ index 332b389..4260d99 100644
  void loading_spinner_screen(void *ctx_json) {
      // --- Config ---
  
-@@ -202,6 +242,35 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -159,6 +200,7 @@ void loading_spinner_screen(void *ctx_json) {
+     lv_obj_remove_flag(screen_root, LV_OBJ_FLAG_SCROLLABLE);
+ 
+     const int32_t screen_height = lv_display_get_vertical_resolution(NULL);
++    const bool has_progress = cfg.contains("progress") && cfg["progress"].is_number_integer();
+ 
+     // 2. Centered Bitcoin logo (baked asset, one per profile — orange disc + white ₿).
+     const lv_image_dsc_t *logo = btc_logo_for_active_profile();
+@@ -180,10 +222,14 @@ void loading_spinner_screen(void *ctx_json) {
+     //    Trailing (dim) arc first so the bright head draws on top, then the bright head.
+     //    The dim segment sits immediately BEHIND the bright one so the pair reads as a
+     //    single comet (bright head [0,45], dim tail [-45,0]); a shared rotation spins them.
+-    lv_obj_t *dim_arc    = loading_spinner_make_comet_arc(screen_root, orbit_diameter, arc_width,
+-                                                          360 - arc_sweep, 360, arc_dim);
+-    lv_obj_t *bright_arc = loading_spinner_make_comet_arc(screen_root, orbit_diameter, arc_width,
+-                                                          0, arc_sweep, arc_bright);
++    lv_obj_t *dim_arc    = nullptr;
++    lv_obj_t *bright_arc = nullptr;
++    if (!has_progress) {
++        dim_arc    = loading_spinner_make_comet_arc(screen_root, orbit_diameter, arc_width,
++                                                    360 - arc_sweep, 360, arc_dim);
++        bright_arc = loading_spinner_make_comet_arc(screen_root, orbit_diameter, arc_width,
++                                                    0, arc_sweep, arc_bright);
++    }
+ 
+     // 4. Optional status text, centered above the spinner (Python positions it in the
+     //    band between the screen top and the top of the orbit).
+@@ -202,6 +248,35 @@ void loading_spinner_screen(void *ctx_json) {
          }
      }
  
-+    // 5. Optional progress bar and percentage, as far below the spinner as the text is above
++    // 5. Optional progress bar and percentage, as far below the orbit as the text is above
 +    //    it. The scan's layout: they share the display's short side, inset twice on each end,
 +    //    and the bar leaves room for "100%".
-+    if (cfg.contains("progress") && cfg["progress"].is_number_integer()) {
++    if (has_progress) {
 +        const int32_t short_side   = LV_MIN(lv_display_get_horizontal_resolution(NULL), screen_height);
 +        const int32_t orbit_bottom = (screen_height + logo_size) / 2 + orbit_gap;
 +        const int32_t text_middle  = (screen_height - orbit_bottom + lv_font_get_line_height(&TOP_NAV_TITLE_FONT)) / 2;
@@ -233,16 +261,31 @@ index 332b389..4260d99 100644
      // --- Animation setup ---
  
      // Self-driven spin (see loading_spinner_spin_timer_cb): a clamped wall-clock
+@@ -211,9 +286,11 @@ void loading_spinner_screen(void *ctx_json) {
+     // dim tail); the GIF path advances 70 ms/frame, each unclamped (< 60° step), for a
+     // seamless 7-frame loop. The DELETE callback on the root tears the timer + ctx down
+     // when the host's next screen replaces this one.
+-    loading_spinner_spin_ctx_t *ctx = new loading_spinner_spin_ctx_t{ bright_arc, dim_arc, nullptr, lv_tick_get(), 0 };
+-    ctx->timer = lv_timer_create(loading_spinner_spin_timer_cb, LOADING_SPINNER_SPIN_TICK_MS, ctx);
+-    lv_obj_add_event_cb(screen_root, loading_spinner_cleanup_cb, LV_EVENT_DELETE, ctx);
++    if (!has_progress) {
++        loading_spinner_spin_ctx_t *ctx = new loading_spinner_spin_ctx_t{ bright_arc, dim_arc, nullptr, lv_tick_get(), 0 };
++        ctx->timer = lv_timer_create(loading_spinner_spin_timer_cb, LOADING_SPINNER_SPIN_TICK_MS, ctx);
++        lv_obj_add_event_cb(screen_root, loading_spinner_cleanup_cb, LV_EVENT_DELETE, ctx);
++    }
+ 
+     // Screensaver policy: the spinner shows while a long host task runs with zero input, so
+     // the saver must never cover it — default_allow=false. The flag suppresses the saver
 diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h b/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
-index 36a5f50..3c679eb 100644
+index 36a5f50..d8482db 100644
 --- a/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
 +++ b/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
 @@ -91,6 +91,9 @@ void seed_export_xpub_details_screen(void *ctx_json);
  void seed_review_passphrase_screen(void *ctx_json);
  void seed_words_screen(void *ctx_json);
  void loading_spinner_screen(void *ctx_json);
-+// Advance the progress bar and percentage on a live loading_spinner_screen (0 to 100), without
-+// restarting its spin. Does nothing unless such a screen is active and was built with one.
++// Advance the progress bar and percentage on a live loading_spinner_screen (0 to 100), in
++// place. Does nothing unless such a screen is active and was built with one.
 +void loading_spinner_set_progress(int percent);
  void qr_display_screen(void *ctx_json);
  // Zoomed, pannable SeedQR transcription view (parity with Python

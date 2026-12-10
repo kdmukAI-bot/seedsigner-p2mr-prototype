@@ -1,5 +1,5 @@
 diff --git a/src/seedsigner/gui/lvgl_screen_runner.py b/src/seedsigner/gui/lvgl_screen_runner.py
-index e4d2c43a..5f9fd193 100644
+index e4d2c43a..32ca2183 100644
 --- a/src/seedsigner/gui/lvgl_screen_runner.py
 +++ b/src/seedsigner/gui/lvgl_screen_runner.py
 @@ -613,9 +613,12 @@ def run_lvgl_screen(screen, *, attrs=None):
@@ -10,8 +10,8 @@ index e4d2c43a..5f9fd193 100644
 +def run_loading_screen(text=None, progress=None):
      """Show the native self-animating loading spinner (fire-and-forget).
  
-+    ``progress`` (0 to 100) adds a progress bar with a percentage, which
-+    set_loading_screen_progress() advances.
++    ``progress`` (0 to 100) shows a progress bar with a percentage instead of the spinner.
++    set_loading_screen_progress() advances it.
 +
      Unlike ``run_lvgl_screen``, the loading screen produces no terminal event and is NOT
      polled: it is a pure builder that returns immediately. The native pump task animates

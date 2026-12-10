@@ -71,7 +71,7 @@ warning sits on that menu.
 | Find the seed for a transaction by its fingerprint | These psbts carry no fingerprints. The user picks the seed, and SeedSigner finds out whether it fits by deriving the address. |
 | Change is checked by its derivation path | The same screen, with "change address #0" and "Address verified!". The psbt gives the number of the address, and SeedSigner derives it and compares. |
 | Address explorer, and a search when verifying an address | One receive address to show or compare. |
-| "Signing..." | The type's name, as in "Signing with SHRINCS...". SHRINCS also gets the progress bar and percentage from QR scanning, because it takes seconds for each input. |
+| "Signing..." | The type's name, as in "Signing with SHRINCS...". SHRINCS takes seconds for each input, so it gets the progress bar and percentage from QR scanning, for all inputs together. They replace the spinner, which would add a second to each signature. |
 | Signed transaction as an animated QR code | No new screen, but SHRINCS needs many more frames (below). |
 | Seed options | A "P2MR wallet" entry, with "Export wallet" and "Show address". |
 | | An experimental setting, off by default, that works only on test networks. The prototype's build has it on and starts on testnet. |
@@ -80,13 +80,14 @@ Measured on the Waveshare ESP32-P4 Touch LCD 4.3, in the app:
 
 | Step | Time |
 |---|---|
-| Derive the keys of one address, once for each address | 1.8 seconds |
-| Derive everything in the export | 7 seconds |
+| Derive the keys of one address, once for each address | 1.5 seconds |
+| Derive everything in the export | 6 seconds |
 | Sign one input with P-521 | 1.3 seconds |
-| Sign one input with SHRINCS | 9.6 seconds |
+| Sign one input with SHRINCS | 6.7 seconds |
 
-The signer uses the chip's SHA unit. Our benchmarks of the same SHRINCS parameters got to 4
-to 5 seconds with more tuning.
+SHRINCS runs on one core and the chip's SHA unit. Our benchmark of the same method takes 4.9
+seconds. It has no display to update, and leaves out a check for stack overflows that
+SeedSigner's firmware has on.
 
 QR frames for one input, calculated from SeedSigner's density table:
 

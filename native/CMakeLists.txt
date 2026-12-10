@@ -19,8 +19,10 @@ idf_component_register(
         mbedtls
     PRIV_REQUIRES
         esp_hw_support
+    LDFRAGMENTS
+        "esp32/linker.lf"
 )
 # One SHRINCS signature takes over a million hashes: optimize for speed, whatever the rest
 # of the firmware does, and hash on the chip's SHA unit
-target_compile_options(${COMPONENT_LIB} PRIVATE -O2)
+target_compile_options(${COMPONENT_LIB} PRIVATE -O3)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE P2MR_HARDWARE_SHA256=1)

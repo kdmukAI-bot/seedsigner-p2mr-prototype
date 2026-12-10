@@ -1,0 +1,9 @@
+# Keeps the code that every hash goes through in the chip's internal memory. From external
+# memory, it would compete with the display for the cache.
+[mapping:p2mr_signer]
+archive: libesp-p2mr-signer.a
+entries:
+    sha256_hardware (noflash)
+    sha2_256 (noflash)
+    slh_sha2 (noflash)
+    slh_dsa (noflash)
