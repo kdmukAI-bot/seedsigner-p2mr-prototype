@@ -42,6 +42,8 @@ class Explorer:
         self.requests = []
         self.fee_rate = 1
         self.is_slow = False    # to list spends that have no block yet
+        self.hangs = False      # when asked about an address
+        self.late = 0           # how many requests for a raw transaction come too early
         self.blocks = {}
 
     def transactions(self):
@@ -86,6 +88,11 @@ class Explorer:
     def handle(self, route, request):
         url = urlsplit(request.url)
         self.requests.append((request.method, url.path))
+        if self.hangs and "/address/" in url.path:
+            return
+        if self.late and url.path.endswith("/hex"):
+            self.late -= 1
+            return route.fulfill(status=404, body="Transaction not found", headers={"Access-Control-Allow-Origin": "*"})
         status, text = self.answer(request.method, url.path.removeprefix("/api"), url.query, request.post_data)
         route.fulfill(status=status, body=text, headers={"Access-Control-Allow-Origin": "*"})
 
@@ -105,8 +112,10 @@ class Faucet:
             result = dict(isError=True, content=[dict(type="text", text="faucet: your IP claimed recently; try again in 9 min")])
         else:
             claim = call["params"]["arguments"]
-            regtest.fund(claim["address"], claim["sats"], mined=False)
-            result = dict(content=[dict(type="text", text="{}")])
+            name = regtest.fund(claim["address"], claim["sats"], mined=False)
+            with open(os.path.join(regtest.WORK, name)) as f:
+                txid = regtest.Transaction.parse(bytes.fromhex(f.read())).txid().hex()
+            result = dict(content=[dict(type="text", text=json.dumps(dict(txid=txid, sats=claim["sats"])))])
         route.fulfill(json=dict(jsonrpc="2.0", id=call["id"], result=result), headers=headers)
 
 
@@ -213,10 +222,15 @@ def quick_start(page, camera, explorer, faucet):
     print("   from Start to the transaction's QR code: %.1f s" % (time.time() - start))
     assert not page.is_visible("#send") and page.is_visible("#edit")
     photo(page, "quick-ready")
+    page.click("#edit")
+    assert page.is_visible("#send") and not page.is_visible("#message")
+    page.click("#add-message summary")
+    assert "empty boxes" in type_message(page, " Olá, SHRINCSnet \U0001f680 ")
+    photo(page, "quick-message")
     read_key(page)
     assert page.inner_text("#address") == regtest.signer("address")
-    sign_and_send(page, camera, "quick", "p521", balance="946,791 sats")
-    assert page.is_visible("#send") and page.inner_text("#balance") == "946,791 sats"
+    sign_and_send(page, camera, "quick", "p521", balance="946,727 sats", message="Olá, SHRINCSnet \U0001f680")
+    assert page.is_visible("#send") and page.inner_text("#balance") == "946,727 sats"
     balance = many_payments(page, camera)
     explorer.is_slow = False
     find_coins_again(page, balance)
@@ -229,6 +243,32 @@ def quick_start(page, camera, explorer, faucet):
     print("  ", page.inner_text("#error"))
     assert page.is_visible("#faucet-note") and page.is_visible("#send") and not page.is_visible("#sign")
     photo(page, "quick-refused")
+
+
+def without_address_lookups(page, camera, explorer):
+    """As when SHRINCSnet's index is down, but its node and the rest of the explorer work."""
+    print("== quick start, while address lookups hang")
+    explorer.hangs, explorer.late = True, 2
+    page.click("#start-over")
+    start = time.time()
+    page.click("#start-quick")
+    page.wait_for_selector("#sign:not([hidden])", timeout=40000)
+    print("   from Start to the transaction's QR code: %.1f s" % (time.time() - start))
+    assert page.inner_text("#balance") == "1,000,000 sats" and page.is_visible("#incomplete")
+    photo(page, "no-lookups")
+    read_key(page)
+    sign_and_send(page, camera, "quick", "shrincs", balance="946,791 sats")
+    assert page.is_visible("#incomplete")
+    # A reload knows as much, and the next payment spends the change
+    page.reload()
+    until(page, "document.querySelector('#balance').textContent === '946,791 sats'")
+    page.click("#create")
+    page.wait_for_selector("#sign:not([hidden])")
+    sign_and_send(page, camera, "quick", "p521", change=1, balance="893,582 sats")
+    explorer.hangs = False
+    page.reload()
+    until(page, "document.querySelector('#balance').textContent === '893,582 sats'")
+    assert not page.is_visible("#incomplete")
 
 
 def test_key_step_by_step(page, camera):
@@ -247,18 +287,51 @@ def test_key_step_by_step(page, camera):
     assert page.inner_text("#address") == regtest.signer("address") and page.is_visible("#key")
 
 
+def type_message(page, message, fits=None):
+    """The transaction's QR code follows the message, which stops at 80 bytes."""
+    before = read_page_qr(page)
+    page.fill("#message", message)
+    assert "stale" in page.get_attribute("#qr", "class") and page.is_disabled("#scan-signed")
+    until(page, "!document.querySelector('#qr').classList.contains('stale')")
+    fits = message.strip() if fits is None else fits
+    assert page.input_value("#message").strip() == fits and page.is_enabled("#scan-signed")
+    note = page.inner_text("#message-note")
+    assert note.startswith("%d of 80 bytes." % len(fits.encode()) if fits else "Anyone can read it"), note
+    after = read_page_qr(page)
+    assert after != before and fits.encode() in after
+    return note
+
+
+def reload_while_signing(page):
+    """The same psbt and form come back, and the message can still change."""
+    def form():
+        values = [page.input_value(field) for field in ("#recipient", "#sats", "#fee-rate", "#message")]
+        return values + [page.evaluate("document.querySelector('input[name=signature]:checked').value"),
+                         page.is_visible("#random-note"), page.inner_text("#unsigned-note")]
+    psbt, before = read_page_qr(page), form()
+    for _ in range(2):
+        page.reload()
+        page.wait_for_selector("#sign:not([hidden])")
+        assert read_page_qr(page) == psbt and form() == before, (before, form())
+    print("   the transaction survives a reload")
+
+
 def many_payments(page, camera):
     """
     A test key never runs out of change addresses, though the signer exports only three. Each
     payment starts before the page has had time to refresh the balance after the last one.
     """
     print("== the same key, until it needs more change addresses than the signer exports")
+    page.click("#advanced summary")
     page.check("input[value=p521]")
     for change in range(1, 5):
         page.click("#create")
         page.wait_for_selector("#sign:not([hidden])")
-        balance = "{:,} sats".format(946_791 - change * 50_394)
+        balance = "{:,} sats".format(946_727 - change * 50_394)
         sign_and_send(page, camera, "p521", None, change=change, mined=False, balance=balance if change == 4 else None)
+    # The explorer still doesn't list the last payments
+    page.reload()
+    until(page, "document.querySelector('#balance').textContent === '%s'" % balance)
     return balance
 
 
@@ -286,16 +359,43 @@ def spend(page, camera, signature, change, choice=None):
         page.click("#new-address")
     paid = page.input_value("#recipient")
     page.fill("#sats", "50000")
+    if not page.is_visible("input[value=either]"):
+        page.click("#advanced summary")
     page.check("input[value=%s]" % signature)
+    message = ""
+    if signature == "shrincs":
+        # The longest one
+        message = "Chancellor on brink of second bailout for banks, and then of a third bailout too"
+        page.click("#add-message summary")
+        page.fill("#message", "Written before the transaction")
+        photo(page, "message")
     page.click("#create")
     page.wait_for_selector("#sign:not([hidden])")
-    sign_and_send(page, camera, signature, choice, change=change)
+    if message:
+        assert b"Written before the transaction" in read_page_qr(page)
+        assert "boxes" not in type_message(page, "é" * 41, "é" * 40)
+        type_message(page, "\U0001f680" * 21, "\U0001f680" * 20)
+        type_message(page, "")
+        type_message(page, message + "!", message)
+        # One letter at a time, with the QR code catching up in between
+        page.fill("#message", "")
+        page.locator("#message").press_sequentially(message, delay=20)
+        until(page, "!document.querySelector('#qr').classList.contains('stale')")
+        # It stays when the payment changes
+        page.click("#create")
+        page.wait_for_selector("#sign:not([hidden])")
+        page.reload()
+        page.wait_for_selector("#sign:not([hidden])")
+        type_message(page, "Typed right after a reload")
+        type_message(page, message)
+    reload_while_signing(page)
+    sign_and_send(page, camera, signature, choice, change=change, message=message)
     # The next payment gets a new random recipient, but one typed in stays.
     assert (page.input_value("#recipient") == paid) == (signature == "p521")
     assert paid in page.inner_text("#summary")
 
 
-def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined=True):
+def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined=True, message=""):
     print("  ", page.inner_text("#unsigned-note"))
     photo(page, "sign-" + signature)
     frames = signed_frames(read_page_qr(page), choice)
@@ -309,6 +409,8 @@ def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined
     print("   scanned in %.1f s" % (time.time() - start))
     print("  ", page.inner_text("#summary").replace("\n", " "))
     assert "sats to change address #%d\n" % change in page.inner_text("#summary")
+    summary = page.inner_text("#summary")
+    assert "\nMessage\n%s\n" % message in summary if message else "\nMessage\n" not in summary
     photo(page, "finish-" + signature)
     link = page.locator("#summary a")
     assert link.get_attribute("href") == "https://mempool.shrincsnet.com/tx/" + link.inner_text()
@@ -319,6 +421,10 @@ def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined
     if balance:
         until(page, "document.querySelector('#balance').textContent === '%s'" % balance)
     txid = page.inner_text("#summary").split()[-1]
+    outputs = [bytes.fromhex(out["scriptPubKey"]["hex"]) for out in regtest.cli("getrawtransaction", txid, 1)["vout"]]
+    written = [script for script in outputs if script[:1] == b"\x6a"]
+    assert len(written) == bool(message) and all(script.endswith(message.encode()) for script in written), written
+    assert page.input_value("#message") == ""
     assert txid in regtest.cli("getrawmempool")
     if not mined:
         return
@@ -369,14 +475,14 @@ def main():
             until(page, "document.querySelector('#balance').textContent === '1,000,000 sats'", 20)
             photo(page, "wallet")
 
+            assert page.is_checked("input[value=either]")
             spend(page, camera, "shrincs", change=0)
             spend(page, camera, "p521", change=1)
-            # The browser remembers the wallet, but asks nobody about it until told to
-            asked = len(explorer.requests)
+            # The browser remembers the wallet
             page.reload()
             page.wait_for_selector("#wallet:not([hidden])")
-            page.wait_for_load_state("networkidle")
-            assert page.inner_text("#address") == address and len(explorer.requests) == asked
+            assert page.inner_text("#address") == address and not page.is_visible("#sign")
+            until(page, "document.querySelector('#balance').textContent === '898,105 sats'")
 
             assert not problems, problems
 
@@ -414,6 +520,8 @@ def main():
             assert page.is_visible("#connect") and not page.is_visible("#wallet")
 
             quick_start(page, camera, explorer, faucet)
+            faucet.is_empty = False
+            without_address_lookups(page, camera, explorer)
             test_key_step_by_step(page, camera)
             assert not elsewhere, elsewhere
             browser.close()

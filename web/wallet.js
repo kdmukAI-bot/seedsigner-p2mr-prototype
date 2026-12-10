@@ -1,11 +1,13 @@
 /* One watch-only wallet, and the test key behind it if this page made one. The browser
- * remembers both until forget().
+ * remembers both until forget(), and a payment until it's sent.
  */
 import { coordinator } from './coordinator.js';
 import * as explorer from './explorer.js';
 
 const STORED = 'p2mr-addresses';
 const STORED_KEY = 'p2mr-test-key';
+const STORED_PAYMENT = 'p2mr-payment';
+const STORED_KNOWN = 'p2mr-known';
 
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 const fromHex = (hex) => Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16));
@@ -24,7 +26,21 @@ export async function savedKey() {
   return words ? coordinator('read_key', { words }) : null;
 }
 
+/* A payment that waits for its signature: the psbt, and whatever the page needs to show it */
+export function savePayment(psbt, details) {
+  localStorage.setItem(STORED_PAYMENT, JSON.stringify({ ...details, psbt: toHex(psbt) }));
+}
+
+export function savedPayment() {
+  const saved = JSON.parse(localStorage.getItem(STORED_PAYMENT));
+  return saved && { ...saved, psbt: fromHex(saved.psbt) };
+}
+
+export const forgetPayment = () => localStorage.removeItem(STORED_PAYMENT);
+
 export function forget() {
+  forgetPayment();
+  sessionStorage.removeItem(STORED_KNOWN);
   localStorage.removeItem(STORED);
   localStorage.removeItem(STORED_KEY);
 }
@@ -40,8 +56,10 @@ export class Wallet {
     await wallet.use(text.trim().toUpperCase());
     wallet.key = key && receiveKeys(key.wallet) === receiveKeys(wallet.text) ? key : null;
     wallet.transactions = null;    // txid => raw transaction, once refresh() has run
-    wallet.sent = new Map();       // the same, for what this page has broadcast
-    wallet.sentSeen = 0;           // how many of those the last refresh() knew about
+    // The same, for what this tab got from the faucet or broadcast. The explorer may take a
+    // while to list those, or be unable to look up addresses at all.
+    wallet.known = new Map(JSON.parse(sessionStorage.getItem(STORED_KNOWN)) ?? []);
+    wallet.knownSeen = 0;          // how many of those the last refresh() had
     return wallet;
   }
 
@@ -63,7 +81,7 @@ export class Wallet {
 
   /* If not, a new payment could spend the same coins as the last one. */
   get isCurrent() {
-    return this.transactions !== null && this.sentSeen === this.sent.size;
+    return this.transactions !== null && this.knownSeen === this.known.size;
   }
 
   ask(action, request = {}) {
@@ -75,14 +93,20 @@ export class Wallet {
    */
   async refresh() {
     const history = new Map();
-    // The explorer takes a while to list a new transaction, whose coins are already spent
-    const transactions = new Map(this.sent);
-    const sentSeen = this.sent.size;
+    const transactions = new Map(this.known);
+    const knownSeen = this.known.size;
     const getStatus = () => this.ask('status', { transactions: [...transactions.values()] });
+    let isComplete = true;
     let status;
     let checked = 0;
     do {
-      for (const [txid, confirmed] of await explorer.history(this.addresses[checked++])) {
+      const found = await explorer.history(this.addresses[checked++]);
+      if (!found) {
+        // What the last refresh() found is still worth having
+        for (const [txid, hex] of this.transactions ?? []) transactions.set(txid, hex);
+        isComplete = false;
+      }
+      for (const [txid, confirmed] of found ?? []) {
         history.set(txid, confirmed);
         if (!transactions.has(txid)) {
           transactions.set(txid, this.transactions?.get(txid) ?? await explorer.rawTransaction(txid));
@@ -98,29 +122,40 @@ export class Wallet {
       }
     } while (checked <= status.change_used);
     this.transactions = transactions;
-    this.sentSeen = sentSeen;
-    const pending = status.coins.filter((coin) => !history.get(coin.outpoint.split(':')[0]));
-    return { sats: status.sats, pending: pending.reduce((sum, coin) => sum + coin.sats, 0) };
+    this.knownSeen = knownSeen;
+
+    let pending = 0;
+    for (const { outpoint, sats } of status.coins) {
+      const txid = outpoint.split(':')[0];
+      if (!(history.get(txid) ?? await explorer.isConfirmed(txid).catch(() => false))) pending += sats;
+    }
+    return { sats: status.sats, pending, isComplete };
   }
 
   /* Returns the unsigned psbt's bytes, its fee, and its change: the sats and the number of the
    * change address.
    */
-  async create({ address, sats, feeRate, signature }) {
+  async create({ address, sats, feeRate, signature, message }) {
     if (!address) throw new Error("Enter the recipient's address.");
     if (!Number.isSafeInteger(sats) || sats < 330) throw new Error('Enter an amount of at least 330 sats.');
     if (!Number.isInteger(feeRate) || feeRate < 1 || feeRate > 1000) {
       throw new Error('Enter a fee rate from 1 to 1000 sat/vB.');
     }
     const { psbt, fee, change } = await this.ask('create', {
-      address, sats, signature, fee_rate: feeRate, transactions: [...this.transactions.values()],
+      address, sats, signature, message, fee_rate: feeRate, transactions: [...this.transactions.values()],
     });
     return { psbt: fromHex(psbt), fee, change };
   }
 
   async broadcast({ txid, hex }) {
     await explorer.broadcast(hex);
-    this.sent.set(txid, hex);
+    this.remember(txid, hex);
+  }
+
+  /* Adds a transaction without waiting for the explorer to list it, also after a reload. */
+  remember(txid, hex) {
+    this.known.set(txid, hex);
+    sessionStorage.setItem(STORED_KNOWN, JSON.stringify([...this.known]));
   }
 
   /* Checks the signatures. Returns the transaction's hex, txid, vsize, fee, and signatures. */

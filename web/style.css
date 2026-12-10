@@ -50,7 +50,10 @@ summary { cursor: pointer; color: var(--quiet); }
 textarea { margin: .5rem 0; }
 .qr { display: block; width: 100%; max-width: 26rem; margin: 0 auto .75rem; border-radius: 8px;
   image-rendering: pixelated; background: #fff; }
+.qr.stale { opacity: .15; }
 #key-qr { max-width: 18rem; }
+#message { margin-top: .5rem; }
+#message-note { margin: .5rem 0 0; }
 #create { margin-top: 1rem; }
 #sign .row { margin: 1rem 0 0; }
 #key .note { margin: .75rem 0 0; }

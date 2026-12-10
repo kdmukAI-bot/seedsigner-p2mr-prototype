@@ -272,13 +272,47 @@ def test_refusals():
     raises(transaction.P2MRNegativeFeeError, P2MRTransaction, make_psbt(change=60001), wallet())
 
 
-def test_output_without_an_address():
+def with_scripts(*scripts, value=0):
+    """A psbt with an extra output for each script."""
     psbt = make_psbt()
+    vout = psbt.tx.vout + [TransactionOutput(value, Script(script)) for script in scripts]
+    longer = PSBT(Transaction(version=2, vin=psbt.tx.vin, vout=vout, locktime=0))
+    for old, new in zip(psbt.inputs + psbt.outputs, longer.inputs + longer.outputs):
+        new.unknown = old.unknown
+    for old, new in zip(psbt.inputs, longer.inputs):
+        new.witness_utxo = old.witness_utxo
+    return PSBT.parse(longer.serialize())
+
+
+def test_op_return():
+    for data, push in ((b"h", b"\x01"), (b"h" * 75, b"\x4b"), (b"h" * 76, b"\x4c\x4c"), (b"\xff" * 255, b"\x4c\xff")):
+        tx = P2MRTransaction(with_scripts(b"\x6a" + push + data), wallet())
+        assert tx.op_return_data == data, tx.op_return_data
+        assert not tx.has_scripts_without_address
+        assert len(tx.destinations) == 1 and tx.fee == 1000
+    tx = P2MRTransaction(make_psbt(), wallet())
+    assert tx.op_return_data is None and not tx.has_scripts_without_address
+
+    # With nothing else to pay, all of the coins would go to the fee
+    psbt = make_psbt(change=0)
     psbt.outputs[0].script_pubkey = Script(b"\x6a\x02hi")
-    tx = P2MRTransaction(psbt, wallet())
-    assert tx.destinations[0][0] == "script 6a026869", tx.destinations
-    assert tx.has_scripts_without_address
-    assert not P2MRTransaction(make_psbt(), wallet()).has_scripts_without_address
+    psbt.outputs[0].value = 0
+    raises(transaction.P2MRError, P2MRTransaction, PSBT.parse(psbt.serialize()), wallet())
+
+
+def test_output_that_the_review_cannot_show():
+    """Malformed or unusual OP_RETURN scripts, one that burns coins, and a second one."""
+    for script in (
+        b"\x6a", b"\x6a\x00", b"\x6a\x51", b"\x6a\x03hi", b"\x6a\x02hi\x02ho", b"\x6a\x4c", b"\x6a\x4c\x00",
+        b"\x6a\x4c\x03hi", b"\x6a\x4d\x02\x00hi", b"\x6a\x4d" + b"h" * 77, b"\x51", b"",
+    ):
+        tx = P2MRTransaction(with_scripts(script), wallet())
+        assert tx.has_scripts_without_address and tx.op_return_data is None, script
+        assert tx.destinations[1] == ("script " + (script.hex() or ""), 0)
+    tx = P2MRTransaction(with_scripts(b"\x6a\x02hi", value=600), wallet())
+    assert tx.has_scripts_without_address and tx.op_return_data is None and tx.spend_amount == 40600
+    tx = P2MRTransaction(with_scripts(b"\x6a\x02hi", b"\x6a\x02ho"), wallet())
+    assert tx.has_scripts_without_address and tx.op_return_data == b"hi"
 
 
 if __name__ == "__main__":

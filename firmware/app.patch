@@ -102,10 +102,10 @@ index b791f1e2..bba0f26b 100644
                        abbreviated_name="priv_warn",
 diff --git a/src/seedsigner/views/p2mr_views.py b/src/seedsigner/views/p2mr_views.py
 new file mode 100644
-index 00000000..9ee4999c
+index 00000000..22bbb6db
 --- /dev/null
 +++ b/src/seedsigner/views/p2mr_views.py
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,556 @@
 +"""
 +PROTOTYPE: Pay-to-Merkle-Root (P2MR) transactions, signed with stateless SHRINCS or P-521.
 +
@@ -120,6 +120,7 @@ index 00000000..9ee4999c
 +
 +from seedsigner.gui.constants import FontAwesomeIconConstants, GUIConstants, SeedSignerIconConstants, StatusType
 +from seedsigner.models.settings import SettingsConstants
++from seedsigner.views.psbt_views import PSBTFinalizeView, PSBTOpReturnView, PSBTSignedQRDisplayView
 +from seedsigner.views.view import (BackStackView, ButtonOption, Destination, MainMenuView,
 +    OptionDisabledView, RET_CODE__BACK_BUTTON, View)
 +
@@ -328,7 +329,7 @@ index 00000000..9ee4999c
 +        try:
 +            tx = transaction.P2MRTransaction(self.controller.psbt, wallet, SettingsConstants.map_network_to_embit(network))
 +            if tx.has_scripts_without_address:
-+                # The review screens could not show these in full (OP_RETURN, for one)
++                # The review screens could not show these in full
 +                raise transaction.P2MRError("Output without an address")
 +            self.controller.psbt_parser = tx
 +        except transaction.P2MRNotOurInputError:
@@ -358,7 +359,7 @@ index 00000000..9ee4999c
 +            num_self_transfer_outputs=0 if tx.destinations else len(tx.change),
 +            num_change_outputs=len(tx.change) if tx.destinations else 0,
 +            destination_addresses=[address for address, amount in tx.destinations],
-+            has_op_return=False,
++            has_op_return=tx.op_return_data is not None,
 +            labels={
 +                "one_input": _("1 input"),
 +                "input_n": _("input {}"),
@@ -463,7 +464,7 @@ index 00000000..9ee4999c
 +            return Destination(P2MRAddressDetailsView, view_args=dict(address_num=self.address_num + 1))
 +        if tx.change:
 +            return Destination(P2MRChangeDetailsView, view_args=dict(change_num=0))
-+        return Destination(P2MRFinalizeView)
++        return Destination(P2MROpReturnView if tx.op_return_data else P2MRFinalizeView)
 +
 +
 +
@@ -500,7 +501,17 @@ index 00000000..9ee4999c
 +            return Destination(BackStackView)
 +        if self.change_num < len(tx.change) - 1:
 +            return Destination(P2MRChangeDetailsView, view_args=dict(change_num=self.change_num + 1))
-+        return Destination(P2MRFinalizeView)
++        return Destination(P2MROpReturnView if tx.op_return_data else P2MRFinalizeView)
++
++
++
++class P2MROpReturnView(PSBTOpReturnView):
++    """The app's own OP_RETURN screen, on the way to this flow's final approval."""
++    def run(self):
++        destination = super().run()
++        if destination.View_cls == PSBTFinalizeView:
++            return Destination(P2MRFinalizeView)
++        return destination
 +
 +
 +
@@ -582,7 +593,6 @@ index 00000000..9ee4999c
 +    def run(self):
 +        from p2mr.wallet import SIGNATURE_TYPE__SHRINCS
 +        from seedsigner.gui.lvgl_screen_runner import run_loading_screen, set_loading_screen_progress
-+        from seedsigner.views.psbt_views import PSBTSignedQRDisplayView
 +
 +        shown = 0
 +
@@ -652,6 +662,22 @@ index 00000000..9ee4999c
 +            button_data=[ButtonOption("Back to Main Menu")],
 +        )
 +        return Destination(MainMenuView, clear_history=True)
+diff --git a/src/seedsigner/views/psbt_views.py b/src/seedsigner/views/psbt_views.py
+index bedbf95c..c6caba37 100644
+--- a/src/seedsigner/views/psbt_views.py
++++ b/src/seedsigner/views/psbt_views.py
+@@ -568,9 +568,10 @@ class PSBTOpReturnView(View):
+         # The host owns the bytes and the human-readable heuristic; the native screen takes
+         # the already-decoded form (text OR hex), never raw bytes. A "strict" decode is a
+         # good enough test for "is this human-readable?" — same heuristic as the PIL screen.
++        # Strict is the default, and MicroPython's decode() takes no keyword arguments.
+         op_return_kwargs = {}
+         try:
+-            op_return_kwargs["text"] = psbt_parser.op_return_data.decode(errors="strict")
++            op_return_kwargs["text"] = psbt_parser.op_return_data.decode()
+         except UnicodeError:
+             # MicroPython raises the UnicodeError base, not the UnicodeDecodeError subclass
+             # (which it lacks); catch the base so this works on both platforms.
 diff --git a/src/seedsigner/views/scan_views.py b/src/seedsigner/views/scan_views.py
 index e5fa1d9f..7ad1ce2b 100644
 --- a/src/seedsigner/views/scan_views.py
@@ -731,10 +757,10 @@ index bfd6088d..91db416d 100644
          # harness globally patches View.run_screen, so a real OpeningSplashView would
 diff --git a/tests/test_flows_p2mr.py b/tests/test_flows_p2mr.py
 new file mode 100644
-index 00000000..583a9a87
+index 00000000..6e6148b9
 --- /dev/null
 +++ b/tests/test_flows_p2mr.py
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,396 @@
 +"""PROTOTYPE: P2MR flows. Needs the prototype's `p2mr` package and its desktop library."""
 +import pytest
 +
@@ -784,6 +810,12 @@ index 00000000..583a9a87
 +        )
 +        for output, (branch, index) in zip(psbt.outputs[1:], change):
 +            output.unknown = {transaction.PSBT_ADDRESS_NUMBER: bytes([branch]) + index.to_bytes(4, "little")}
++        return psbt
++
++
++    def add_op_return(self, psbt, script, value=0):
++        from embit.psbt import OutputScope
++        psbt.outputs.append(OutputScope(vout=TransactionOutput(value, Script(script))))
 +        return psbt
 +
 +
@@ -932,6 +964,55 @@ index 00000000..583a9a87
 +        ]
 +
 +
++    def test_op_return(self):
++        """All of the message, on the app's own OP_RETURN screen, and the same one as in the psbt."""
++        long_text = "Chancellor on brink of second bailout for banks, and then of a third bailout too"
++        for script, change, expected in (
++            (b"\x6a\x05Hello", ((BRANCH__CHANGE, 0),), dict(text="Hello")),
++            (b"\x6a\x4c\x50" + long_text.encode(), (), dict(text=long_text)),
++            (b"\x6a\x02\xff\xfe", ((BRANCH__CHANGE, 0),), dict(hex="fffe", hex_label="raw hex data")),
++        ):
++            self.setup_method()
++            self.load_seed()
++            shown = []
++
++            def record(view):
++                run_screen = view.run_screen
++
++                def recorder(name, **kwargs):
++                    shown.append((name, kwargs))
++                    return run_screen(name, **kwargs)
++                view.run_screen = recorder
++
++            OpReturn, Finalize = p2mr_views.P2MROpReturnView, p2mr_views.P2MRFinalizeView
++            psbt = self.add_op_return(self.make_psbt(change=change), script)
++            steps = self.review_steps()
++            if not change:
++                steps[1:] = [FlowStep(p2mr_views.P2MRNoChangeWarningView, screen_return_value=0)] + steps[1:-1]
++            steps[0].before_run = record
++            last_details = p2mr_views.P2MRChangeDetailsView if change else p2mr_views.P2MRAddressDetailsView
++            self.run_sequence(
++                [
++                    FlowStep(MainMenuView, button_data_selection=MainMenuView.SCAN),
++                    FlowStep(scan_views.ScanView, before_run=self.scan(psbt)),
++                    FlowStep(p2mr_views.P2MRSelectSeedView, screen_return_value=0),
++                ]
++                + steps
++                + [
++                    FlowStep(OpReturn, screen_return_value=RET_CODE__BACK_BUTTON),
++                    FlowStep(last_details, screen_return_value=0),
++                    FlowStep(OpReturn, before_run=record, screen_return_value=0),
++                    FlowStep(Finalize, button_data_selection=Finalize.SIGN_P521),
++                    FlowStep(p2mr_views.P2MRSignView, is_redirect=True),
++                    FlowStep(psbt_views.PSBTSignedQRDisplayView),
++                ]
++            )
++            (overview, overview_args), (name, args) = shown
++            assert overview == "psbt_overview_screen" and overview_args["has_op_return"]
++            assert name == "psbt_op_return_screen"
++            assert dict((k, args[k]) for k in ("text", "hex", "hex_label") if k in args) == expected
++
++
 +    def test_loading_screen_only_for_new_keys(self):
 +        from seedsigner.gui import lvgl_screen_runner
 +        self.load_seed()
@@ -1015,8 +1096,8 @@ index 00000000..583a9a87
 +        psbt.inputs[0].unknown[key] = other.leaves[0].script
 +        false_change = self.make_psbt()
 +        false_change.outputs[1].script_pubkey = other.script_pubkey
-+        op_return = self.make_psbt()
-+        op_return.outputs[0].script_pubkey = Script(b"\x6a\x02hi")
++        # An OP_RETURN that burns coins
++        op_return = self.add_op_return(self.make_psbt(), b"\x6a\x02hi", value=1000)
 +
 +        for bad_psbt, error in ((psbt, "suspicious"), (false_change, "change"), (op_return, "unsupported")):
 +            self.setup_method()

@@ -23,6 +23,10 @@ from embit.script import Script, Witness
 from embit.transaction import Transaction, TransactionInput, TransactionOutput
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, ROOT)
+
+from p2mr.transaction import op_return_data  # noqa: E402
+
 WORK = os.path.join(ROOT, "build", "regtest")
 NODE = "p2mr-regtest"
 MNEMONIC = "abandon " * 11 + "about"
@@ -108,7 +112,7 @@ def mine(txid):
     assert txid in cli("getblock", block)["tx"], "not mined"
 
 
-def spend(address, label, known, signature, choice=None, sats=150000, inputs=1, change=0):
+def spend(address, label, known, signature, choice=None, sats=150000, inputs=1, change=0, message=""):
     """
     known has the files of the transactions that the coordinator gets to see. inputs and
     change say how many inputs it should choose, and which change address. Returns the file
@@ -116,14 +120,21 @@ def spend(address, label, known, signature, choice=None, sats=150000, inputs=1, 
     """
     print(f"\n=== {label}")
     tx_args = [arg for name in known for arg in ("--tx", name)]
-    summary = coordinator("create", *tx_args, "--signature", signature, address, str(sats), "unsigned.psbt")
+    message_args = ["--message", message] if message else []
+    summary = coordinator(
+        "create", *tx_args, "--signature", signature, *message_args, address, str(sats), "unsigned.psbt"
+    )
     print(summary)
     assert json.loads(summary)["change"]["index"] == change
     start = time.time()
     if board:
-        print(sign_on_board("unsigned.psbt", "signed.psbt", choice))
+        review = sign_on_board("unsigned.psbt", "signed.psbt", choice)
     else:
-        print(signer("sign", "unsigned.psbt", "signed.psbt", *([choice] if choice else [])))
+        review = signer("sign", "unsigned.psbt", "signed.psbt", *([choice] if choice else []))
+    print(review)
+    # The board's log escapes any letters outside of ASCII
+    assert (ascii(message)[1:-1] if board else message) in review
+    assert ("psbt_op_return_screen" in review or "OP_RETURN" in review) == bool(message)
     print("signer time %.2f s" % (time.time() - start))
     print(coordinator("finalize", "unsigned.psbt", "signed.psbt", "final.hex"))
     with open(os.path.join(WORK, "final.hex")) as f:
@@ -149,7 +160,10 @@ def spend(address, label, known, signature, choice=None, sats=150000, inputs=1, 
     spent = set(
         cli("getrawtransaction", i["txid"], 1)["vout"][i["vout"]]["scriptPubKey"]["address"] for i in decoded["vin"]
     )
-    paid = set(out["scriptPubKey"]["address"] for out in decoded["vout"])
+    op_returns = [out for out in decoded["vout"] if out["scriptPubKey"]["type"] == "nulldata"]
+    written = [Script(bytes.fromhex(out["scriptPubKey"]["hex"])) for out in op_returns]
+    assert [op_return_data(script) for script in written] == ([message.encode()] if message else []), op_returns
+    paid = set(out["scriptPubKey"]["address"] for out in decoded["vout"] if out not in op_returns)
     assert len(paid) == 2 and not spent & paid, "change went back to an address that was spent from"
     name = f"spend-{txid[:8]}.hex"
     write(name, raw)
@@ -181,14 +195,17 @@ def main():
 
         spend(FAUCET_ADDRESS, "P-521", [fund(address, 200000)], "p521")
         spend(FAUCET_ADDRESS, "SHRINCS, stateless", [fund(address, 200000)], "shrincs")
-        spend(FAUCET_ADDRESS, "Both offered, user picks SHRINCS", [fund(address, 200000)], "either", "shrincs")
+        spend(
+            FAUCET_ADDRESS, "Both offered, user picks SHRINCS, with a message", [fund(address, 200000)], "either", "shrincs",
+            message="Olá from SeedSigner",
+        )
         spend(FAUCET_ADDRESS, "Both offered, user picks P-521", [fund(address, 200000)], "either", "p521")
         two = [fund(address, 100000), fund(address, 100000)]
         spend(FAUCET_ADDRESS, "SHRINCS, two inputs", two, "shrincs", inputs=2)
 
         # One wallet's payments, each with its change at the next change address
         known = [fund(address, 400000)]
-        known.append(spend(FAUCET_ADDRESS, "A payment", known, "p521"))
+        known.append(spend(FAUCET_ADDRESS, "A payment with the longest message", known, "p521", message="Message!" * 10))
         known.append(spend(FAUCET_ADDRESS, "Spends the change", known, "shrincs", change=1))
         known.append(fund(address, 90000))
         known.append(spend(FAUCET_ADDRESS, "Spends change and a receive", known, "p521", inputs=2, change=2))

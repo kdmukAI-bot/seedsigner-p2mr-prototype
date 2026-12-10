@@ -5,6 +5,7 @@ import { FAUCET_TOOLS } from './config.js';
 
 const SATS = 1_000_000;
 
+/* Returns the txid. */
 export async function claim(address) {
   let result;
   try {
@@ -21,5 +22,5 @@ export async function claim(address) {
   }
   const text = result?.content?.[0]?.text ?? 'no reason given';
   if (!result || result.isError) throw new Error(`No test coins yet. The faucet says: ${text.replace(/^(error: )?(faucet: )?/i, '')}`);
-  return SATS;
+  return JSON.parse(text).txid;
 }

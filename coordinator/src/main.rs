@@ -49,6 +49,9 @@ mod cli {
             /// In sats per vbyte.
             #[clap(long, default_value = "1")]
             fee_rate: u64,
+            /// Text for an OP_RETURN output, which anyone can read.
+            #[clap(long)]
+            message: Option<String>,
             address: String,
             sats: u64,
             psbt: PathBuf,
@@ -87,12 +90,13 @@ mod cli {
                 coins,
                 signature,
                 fee_rate,
+                message,
                 address,
                 sats,
                 psbt: path,
             } => {
                 let (psbt, mut summary) =
-                    open(&coins)?.create(&address, sats, fee_rate, signature)?;
+                    open(&coins)?.create(&address, sats, fee_rate, signature, message.as_deref())?;
                 let bytes = psbt.serialize();
                 summary["bytes"] = json!(bytes.len());
                 println!("{summary}");

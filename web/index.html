@@ -51,6 +51,7 @@
     <h2>Wallet</h2>
     <p id="balance" class="balance"></p>
     <p id="pending" class="note" hidden></p>
+    <p id="incomplete" class="note" hidden>SHRINCSnet can't look up addresses right now. This counts only the coins that this page knows about.</p>
     <p class="label">Receive address</p>
     <p id="address" class="code"></p>
     <div class="row">
@@ -80,12 +81,20 @@
         <input id="fee-rate" type="number" inputmode="numeric" min="1" max="1000" step="1">
       </div>
     </div>
-    <fieldset>
-      <legend>Signature</legend>
-      <label><input type="radio" name="signature" value="shrincs" checked> <span><b>SHRINCS</b> Post-quantum. Large: about 1,600 vB with one input.</span></label>
-      <label><input type="radio" name="signature" value="p521"> <span><b>P-521</b> Elliptic curve. Small: about 200 vB with one input.</span></label>
-      <label><input type="radio" name="signature" value="either"> <span><b>Choose on the SeedSigner</b> The fee is set for SHRINCS.</span></label>
-    </fieldset>
+    <details id="add-message">
+      <summary>Add a message (OP_RETURN)</summary>
+      <input id="message" autocomplete="off" aria-label="Message">
+      <p id="message-note" class="note"></p>
+    </details>
+    <details id="advanced">
+      <summary>Advanced</summary>
+      <fieldset>
+        <legend>Signature</legend>
+        <label><input type="radio" name="signature" value="either" checked> <span><b>Choose on the SeedSigner</b> The fee is set for SHRINCS.</span></label>
+        <label><input type="radio" name="signature" value="shrincs"> <span><b>SHRINCS</b> Post-quantum. Large: about 1,600 vB with one input.</span></label>
+        <label><input type="radio" name="signature" value="p521"> <span><b>P-521</b> Elliptic curve. Small: about 200 vB with one input.</span></label>
+      </fieldset>
+    </details>
     <button id="create" class="main">Create the transaction</button>
   </section>
 
@@ -98,7 +107,7 @@
     <input id="density" type="range" min="40" max="300" step="20" value="120">
     <div class="row">
       <button id="scan-signed" class="main">Scan the signed transaction</button>
-      <button id="edit">Change the payment</button>
+      <button id="edit">Change payment or add message</button>
     </div>
   </section>
 

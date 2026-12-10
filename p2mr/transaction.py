@@ -109,6 +109,21 @@ def address_number(scope):
     return value[0], int.from_bytes(value[1:], "little")
 
 
+def op_return_data(script_pubkey):
+    """
+    The data in an OP_RETURN script, or None for any other script. Takes only the usual form,
+    with one push (here of up to 255 bytes), so that the review shows all that the script has.
+    """
+    script = script_pubkey.data
+    if script[:1] != b"\x6a":
+        return None
+    start = 3 if script[1:2] == b"\x4c" else 2  # OP_PUSHDATA1, or a size of up to 75
+    data = script[start:]
+    if not data or script[start - 1] != len(data) or (start == 2 and len(data) > 75):
+        return None
+    return data
+
+
 class P2MRTransaction:
     def __init__(self, psbt, wallet, network="signet"):
         self.psbt = psbt
@@ -121,19 +136,26 @@ class P2MRTransaction:
         # Everything below is what the review screens show
         self.change = []  # (P2MRAddress, amount)
         self.destinations = []  # (address as text, amount)
+        self.op_return_data = None
         self.has_scripts_without_address = False
         for i, out in enumerate(psbt.outputs):
             ours = self._verify_output(i, out)
+            data = op_return_data(out.script_pubkey)
             if ours:
                 self.change.append((ours, out.value))
+            elif data and out.value == 0 and self.op_return_data is None:
+                self.op_return_data = data
             else:
                 try:
                     address = p2mr_address(out.script_pubkey, network)
                 except ValueError:
-                    # OP_RETURN, for one
-                    address = "script " + out.script_pubkey.data.hex()
+                    # Also an OP_RETURN that burns coins, or a second one
+                    # (MicroPython's b"".hex() is not a str)
+                    address = "script " + (out.script_pubkey.data.hex() or "")
                     self.has_scripts_without_address = True
                 self.destinations.append((address, out.value))
+        if not self.change and not self.destinations:
+            raise P2MRError("All of it would go to the fee")
         self.change_amount = sum(amount for _, amount in self.change)
         self.spend_amount = sum(amount for _, amount in self.destinations)
         self.fee = self.input_amount - self.change_amount - self.spend_amount

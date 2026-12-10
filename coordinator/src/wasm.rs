@@ -107,6 +107,7 @@ fn answer(request: &[u8]) -> Result<Value> {
                 number(&request, "sats")?,
                 number(&request, "fee_rate")?,
                 text(&request, "signature")?.parse()?,
+                request["message"].as_str(),
             )?;
             summary["psbt"] = json!(psbt.serialize().to_lower_hex_string());
             summary

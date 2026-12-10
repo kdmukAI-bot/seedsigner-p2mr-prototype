@@ -143,6 +143,9 @@ docker build -f docker/page.Dockerfile --output web/lib .   # makes web/lib/coor
 scripts/web.sh          # serves it here and prints the addresses; `scripts/web.sh stop` ends it
 ```
 
+- **Message:** a payment can carry a message of up to 80 bytes in an OP_RETURN output, for anyone
+  to read. Changing it also updates a QR code that is already on the page. The SeedSigner shows it
+  before signing, with empty boxes for emoji and other characters that its font doesn't have.
 - **Camera:** browsers allow it only over HTTPS. `scripts/web.sh` uses a self-signed
   certificate, so the browser warns about it once. Safari on an iPhone may refuse the camera
   even so.
@@ -151,9 +154,11 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
   change.
 - **Network:** the browser talks to SHRINCSnet directly, so SHRINCSnet sees the wallet's addresses
   and the visitor's IP address. Whether that goes through a VPN is up to the visitor.
+- **Address lookups:** SHRINCSnet's explorer gets these from a separate server. If that one is down,
+  the page still works with the coins that it got from the faucet or sent in the same tab.
 - **Faucet:** it takes no requests from other sites' pages, so the page asks SHRINCSnet's public
   MCP server to make the claim. The faucet limits how often each IP address can ask, and people
-  behind the same VPN server share that limit.
+  on the same network or VPN server share that limit. A group can take turns with one test key.
 - **Wallet code:** SHRINCSnet's library as WebAssembly. It gets random numbers from the page and
   has no other access to it or to the network.
 - **Test keys:** `coordinator/src/keys.rs` repeats the derivation in `p2mr/wallet.py`. The two
@@ -181,5 +186,6 @@ docker run --rm -v "$PWD:/w" -w /w p2mr-coordinator --wallet wallet.txt --help
   needs a way to get more of both.
 - No stateful SHRINCS signatures, multisig, or keys that combine schemes (SHRINCS with P-521,
   or either with secp256k1).
-- `app/` also fixes a bug that is not specific to P2MR: on MicroPython, `encode_qr.py` took
-  every display to be 240 pixels high and split animated QR codes into far too many frames.
+- `app/` also fixes two bugs that are not specific to P2MR, both on MicroPython: `encode_qr.py` took
+  every display to be 240 pixels high and split animated QR codes into far too many frames, and the
+  OP_RETURN screen crashed.

@@ -45,6 +45,11 @@ def sign(wallet, unsigned_path, signed_path, choice):
     for address, amount in tx.change:
         kind = "change" if address.branch == BRANCH__CHANGE else "receive"
         print("Change      %d sats to %s address #%d" % (amount, kind, address.index))
+    if tx.op_return_data:
+        try:
+            print("OP_RETURN   " + tx.op_return_data.decode())
+        except UnicodeError:
+            print("OP_RETURN   hex " + tx.op_return_data.hex())
     print("Fee         %d sats" % tx.fee)
 
     if len(tx.signature_types) == 1:

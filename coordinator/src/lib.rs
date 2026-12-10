@@ -12,6 +12,7 @@ use std::str::FromStr;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bdk_wallet::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
+use bdk_wallet::bitcoin::script::PushBytesBuf;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, Psbt, ScriptBuf, Sequence, Transaction, Weight,
 };
@@ -26,6 +27,8 @@ pub mod keys;
 mod wasm;
 
 const EXPORT_PREFIX: &str = "P2MR:";
+/// Fits on one screen of the ESP32-P4 board without scrolling. Nodes relay more.
+const MAX_MESSAGE_BYTES: usize = 80;
 const UNREADABLE: &str = "That P2MR wallet can't be read. Is it complete?";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -112,18 +115,28 @@ impl Coordinator {
     }
 
     /// An unsigned psbt and a summary of it. Its change goes to the next unused change
-    /// address. `fee_rate` is in sats per vbyte.
+    /// address. `fee_rate` is in sats per vbyte. A `message` goes in an OP_RETURN output.
     pub fn create(
         &mut self,
         address: &str,
         sats: u64,
         fee_rate: u64,
         signature: Signature,
+        message: Option<&str>,
     ) -> Result<(Psbt, Value)> {
         let address = Address::from_str(address)
             .and_then(|address| address.require_network(self.network))
             .context("That is not a valid address on this network.")?;
         let fee_rate = FeeRate::from_sat_per_vb(fee_rate).context("The fee rate is too high.")?;
+        let message = message.filter(|text| !text.is_empty()).map(|text| {
+            let size = text.len();
+            ensure!(
+                size <= MAX_MESSAGE_BYTES,
+                "The message has {size} bytes. It can have up to {MAX_MESSAGE_BYTES}."
+            );
+            Ok(PushBytesBuf::try_from(text.as_bytes().to_vec())?)
+        });
+        let message = message.transpose()?;
         let change = self.wallets.get(1 + self.change_used).map(script).context(
             "All of this wallet's change addresses have been used. Start over with another key.",
         )?;
@@ -150,6 +163,9 @@ impl Coordinator {
                 .fee_rate(fee_rate)
                 .only_witness_utxo()
                 .manually_selected_only();
+            if let Some(message) = &message {
+                builder.add_data(message);
+            }
             for (_, outpoint, input, weight) in &coins[..count] {
                 let sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
                 builder.add_foreign_utxo_with_sequence(*outpoint, input.clone(), *weight, sequence)?;
