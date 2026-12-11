@@ -145,8 +145,8 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
 
 - **Changes:** the payment can still change while its QR code is on display. The code follows.
 - **Fee rate:** each new payment gets the rate that SHRINCSnet's explorer recommends for the next
-  block, unless you enter another. Once its QR code is on display, the rate changes only if you
-  change it.
+  block, unless you enter another: anything from 0.1 sat/vB (SHRINCSnet's minimum) to 1,000,
+  decimals included. Once its QR code is on display, the rate changes only if you change it.
 - **Message:** a payment can carry a message of up to 80 bytes in an OP_RETURN output, for anyone
   to read. The SeedSigner shows it before signing, with empty boxes for emoji and other characters
   that its font doesn't have.

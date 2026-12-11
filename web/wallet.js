@@ -138,8 +138,8 @@ export class Wallet {
   async create({ address, sats, feeRate, signature, message }) {
     if (!address) throw new Error("Enter the recipient's address.");
     if (!Number.isSafeInteger(sats) || sats < 330) throw new Error('Enter an amount of at least 330 sats.');
-    if (!Number.isInteger(feeRate) || feeRate < 1 || feeRate > 1000) {
-      throw new Error('Enter a fee rate from 1 to 1000 sat/vB.');
+    if (!Number.isFinite(feeRate) || feeRate < 0.1 || feeRate > 1000) {    // the coordinator's limits too
+      throw new Error('Enter a fee rate from 0.1 to 1000 sat/vB.');
     }
     const { psbt, fee, change } = await this.ask('create', {
       address, sats, signature, message, fee_rate: feeRate, transactions: [...this.transactions.values()],

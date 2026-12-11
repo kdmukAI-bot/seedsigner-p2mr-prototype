@@ -394,17 +394,26 @@ def reload_while_signing(page):
 def many_payments(page, camera, left):
     """
     A test key never runs out of change addresses, though the signer exports only three. Each
-    payment starts before the page has had time to refresh the balance after the last one.
+    payment starts before the page has had time to refresh the balance after the last one. The
+    first pays the lowest rate that the page allows, which the node has to relay.
     """
     print("== the same key, until it needs more change addresses than the signer exports")
     page.click("#advanced summary")
     page.check("input[value=p521]")
     for change in range(1, 5):
+        lowest = change == 1
+        if lowest:
+            page.fill("#fee-rate", "0.1")
         page.click("#create")
         page.wait_for_selector("#sign:not([hidden])")
-        left -= random_amount(page) + 394
+        # BDK rounds up the fee for each part of the transaction on its own, which at 0.1
+        # sat/vB makes 22 sats instead of 20
+        left -= random_amount(page) + (22 if lowest else 394)
         balance = as_text(left)
         sign_and_send(page, camera, "p521", None, change=change, mined=False, balance=balance if change == 4 else None)
+        if lowest:
+            assert "Fee\n22 sats (0.11 sat/vB)" in page.inner_text("#summary")
+            page.fill("#fee-rate", "")    # the next payment gets the explorer's rate
     # The explorer still doesn't list the last payments
     page.reload()
     until(page, "document.querySelector('#balance').textContent === '%s'" % balance)
@@ -414,7 +423,7 @@ def many_payments(page, camera, left):
 def follow_fee_rate(page, explorer):
     """Each new payment gets the current rate, but a QR code on display and a typed rate stay."""
     def rate():
-        return int(page.input_value("#fee-rate"))
+        return float(page.input_value("#fee-rate"))
 
     def create():
         page.click("#create")
@@ -456,7 +465,7 @@ def follow_fee_rate(page, explorer):
     create()
     assert rate() == 120
     explorer.fee_rate = 50
-    page.fill("#fee-rate", "3")
+    page.fill("#fee-rate", "2.1")
     until(page, "!document.querySelector('#qr').classList.contains('stale')")
     page.reload()
     page.wait_for_selector("#sign:not([hidden])")
@@ -465,7 +474,7 @@ def follow_fee_rate(page, explorer):
     page.click("#create")
     until(page, "document.querySelector('#sign').hidden && !document.querySelector('#error').hidden")
     check_balance()
-    assert rate() == 3
+    assert rate() == 2.1
     page.fill("#fee-rate", "")
     page.fill("#sats", sats)
     explorer.fee_rate = usual

@@ -63,6 +63,10 @@ fn number(request: &Value, name: &str) -> Result<u64> {
     request[name].as_u64().with_context(|| format!("{name} is not a whole number"))
 }
 
+fn decimal(request: &Value, name: &str) -> Result<f64> {
+    request[name].as_f64().with_context(|| format!("{name} is not a number"))
+}
+
 fn psbt(request: &Value, name: &str) -> Result<Psbt> {
     let bytes = Vec::<u8>::from_hex(text(request, name)?)?;
     Psbt::deserialize(&bytes).context("That transaction can't be read.")
@@ -105,7 +109,7 @@ fn answer(request: &[u8]) -> Result<Value> {
             let (psbt, mut summary) = coordinator.create(
                 text(&request, "address")?,
                 number(&request, "sats")?,
-                number(&request, "fee_rate")?,
+                decimal(&request, "fee_rate")?,
                 text(&request, "signature")?.parse()?,
                 request["message"].as_str(),
             )?;

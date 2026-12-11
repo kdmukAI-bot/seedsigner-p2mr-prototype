@@ -46,9 +46,9 @@ mod cli {
             /// p521, shrincs, or either (the signer chooses, and the fee allows for both).
             #[clap(long)]
             signature: Signature,
-            /// In sats per vbyte.
+            /// In sats per vbyte, such as 2.1.
             #[clap(long, default_value = "1")]
-            fee_rate: u64,
+            fee_rate: f64,
             /// Text for an OP_RETURN output, which anyone can read.
             #[clap(long)]
             message: Option<String>,

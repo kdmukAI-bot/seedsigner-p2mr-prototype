@@ -29,6 +29,9 @@ mod wasm;
 const EXPORT_PREFIX: &str = "P2MR:";
 /// Fits on one screen of the ESP32-P4 board without scrolling. Nodes relay more.
 const MAX_MESSAGE_BYTES: usize = 80;
+/// In sats per vbyte, and the web page's limits too. SHRINCSnet relays down to 0.1.
+const MIN_FEE_RATE: f64 = 0.1;
+const MAX_FEE_RATE: f64 = 1000.0;
 const UNREADABLE: &str = "That P2MR wallet can't be read. Is it complete?";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -115,19 +118,20 @@ impl Coordinator {
     }
 
     /// An unsigned psbt and a summary of it. Its change goes to the next unused change
-    /// address. `fee_rate` is in sats per vbyte. A `message` goes in an OP_RETURN output.
+    /// address. `fee_rate` is in sats per vbyte and may have decimals. A `message` goes
+    /// in an OP_RETURN output.
     pub fn create(
         &mut self,
         address: &str,
         sats: u64,
-        fee_rate: u64,
+        fee_rate: f64,
         signature: Signature,
         message: Option<&str>,
     ) -> Result<(Psbt, Value)> {
         let address = Address::from_str(address)
             .and_then(|address| address.require_network(self.network))
             .context("That is not a valid address on this network.")?;
-        let fee_rate = FeeRate::from_sat_per_vb(fee_rate).context("The fee rate is too high.")?;
+        let fee_rate = to_fee_rate(fee_rate)?;
         let message = message.filter(|text| !text.is_empty()).map(|text| {
             let size = text.len();
             ensure!(
@@ -237,6 +241,20 @@ impl Coordinator {
         });
         Ok((serialize_hex(&tx), summary))
     }
+}
+
+/// FeeRate counts sats per 1,000 weight units: steps of 1/250 sat per vbyte. The rate
+/// rounds to the nearest 1/1,000 sat per vbyte first (Bitcoin Core's precision), so that
+/// float error can't tip it into the next step, and then up to a whole step, so that the
+/// fee never falls short of the rate asked for. 2.1 sat/vB is exactly 525 sats per 1,000
+/// weight units.
+fn to_fee_rate(sat_per_vb: f64) -> Result<FeeRate> {
+    ensure!(
+        (MIN_FEE_RATE..=MAX_FEE_RATE).contains(&sat_per_vb),
+        "Enter a fee rate from {MIN_FEE_RATE} to {MAX_FEE_RATE} sat/vB."
+    );
+    let sat_per_kvb = (sat_per_vb * 1000.0).round() as u64;
+    Ok(FeeRate::from_sat_per_kwu(sat_per_kvb.div_ceil(4)))
 }
 
 /// The descriptor of one address in the export: a SHRINCS key (48 bytes) and a P-521 key (66
