@@ -558,8 +558,18 @@ newRecipient();
 newAmount();
 clearMessage();
 (async () => {
-  const saved = await savedKey();
-  const opened = await Wallet.reopen(saved);
+  let saved;
+  let opened;
+  try {
+    saved = await savedKey();
+    opened = await Wallet.reopen(saved);
+  } catch (error) {
+    // Addresses and wallets change freely between versions of this prototype, so a wallet
+    // that an older version saved may not open. The page can't go on without forgetting it.
+    show('start-over');
+    throw new Error('The wallet that this browser saved can\'t be opened. It may come from an older '
+      + `version of this page. "Start over" forgets it. The error: ${error.message}`);
+  }
   const waiting = savedPayment();
   await showWallet(opened, opened ? opened.key : saved);
   if (!opened) return;

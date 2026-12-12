@@ -776,6 +776,18 @@ def main():
             page.wait_for_load_state("networkidle")
             assert page.is_visible("#connect") and not page.is_visible("#wallet")
 
+            # A wallet that an older version of the page saved, which this one can't read:
+            # "Start over" is the way out
+            page.evaluate("localStorage.setItem('p2mr-addresses', 'P2MR:ABCD')")
+            page.reload()
+            page.wait_for_selector("#error:not([hidden])")
+            assert "older version" in page.inner_text("#error") and page.is_visible("#start-over")
+            assert not page.is_visible("#connect") and not page.is_visible("#wallet")
+            page.click("#start-over")
+            page.wait_for_selector("#quick:not([hidden])")
+            assert page.evaluate("localStorage.getItem('p2mr-addresses')") is None
+            assert not page.is_visible("#error") and not page.is_visible("#start-over")
+
             quick_start(page, camera, explorer, faucet)
             faucet.is_empty = False
             without_address_lookups(page, camera, explorer)

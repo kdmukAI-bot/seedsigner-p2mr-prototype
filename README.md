@@ -288,6 +288,10 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
 - **Change:** for a test key, the page makes as many change addresses as it needs. For any other
   seed, it has only the three that the SeedSigner exports, so it stops after three payments with
   change.
+- **Saved wallet:** the browser remembers the test key, the wallet, and a payment that waits for
+  its signature, until "Start over". Addresses change between versions of the prototype, so a
+  wallet that an older version saved may not open. The page then says so and offers only
+  "Start over", which forgets it.
 - **Network:** the browser talks to SHRINCSnet directly, so SHRINCSnet sees the wallet's addresses
   and the visitor's IP address. Whether that goes through a VPN is up to the visitor.
 - **Address lookups:** SHRINCSnet's explorer gets these from a separate server. If that one is down,
