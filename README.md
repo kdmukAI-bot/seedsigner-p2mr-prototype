@@ -7,11 +7,13 @@ signatures (post-quantum) and Schnorr signatures over P-521.
 **For a test network only.** The signature schemes are drafts, the code is unreviewed, and
 the way keys are derived will change.
 
-It runs in two places:
+It runs in three places:
 
 - **On an ESP32-P4 board,** in SeedSigner's app and MicroPython firmware. It has signed
   SHRINCS and P-521 transactions that were mined on SHRINCSnet, with nothing but QR codes
   between the board and the wallet page.
+- **On a Raspberry Pi Zero W,** in the same app on CPython, with SHRINCS signing on the
+  Pi's GPU. It passes the regtest check with the app on the Pi as the signer.
 - **On a desktop,** as text in a terminal, on the firmware's MicroPython version and with
   its embit, secp256k1, and hashlib code. Its transactions of both types were mined on
   SHRINCSnet itself.
@@ -25,13 +27,15 @@ It runs in two places:
 |---|---|
 | `native/` | The signer in plain C, its MicroPython module (`mpy/`), and the ESP-IDF component |
 | `p2mr/` | Wallet, transaction review, and signing, in Python for MicroPython and CPython |
-| `firmware/` | What changes in the SeedSigner app (`app.patch`) and in seedsigner-micropython-builder (`builder.patch`) |
+| `firmware/` | What changes in the SeedSigner app (`app.patch`), in seedsigner-micropython-builder (`builder.patch`), and in seedsigner-raspi-lvgl (`raspi-lvgl.patch`) |
 | `app/` | The app with that patch, which `scripts/fetch_deps.sh` makes. The P2MR screens are in `views/p2mr_views.py`. |
 | `signer.py` | The offline signer as text in a terminal |
 | `coordinator/` | The online half, in Rust: a watch-only wallet on SHRINCSnet's fork of BDK |
 | `web/` | The wallet page: the online half as a static web page, which trades QR codes with the signer |
 | `tests/regtest.py` | The whole flow against SHRINCSnet's node, on a private chain |
 | `tests/board.py` | Drives the app on a board over its serial console |
+| `native/pi/` | The Raspberry Pi Zero W's SHRINCS signing, on its GPU or its ARM |
+| `tests/pi_board.py` | Drives the app on a Raspberry Pi Zero W over ssh |
 
 `native/slh_dsa/` is a copy of slhdsa-c as Blockstream's jade-hbs has it (Apache-2.0, ISC,
 or MIT), with two changes: it can hash on the ESP32's SHA unit, and it reports progress by the
@@ -145,6 +149,45 @@ board before each boot's runs:
 # P-521, behind each screen the app can show while it signs (3 boots, 5 runs each)
 .venv/bin/python scripts/time_p521.py $PORT 3
 ```
+
+## The Raspberry Pi Zero W
+
+For a Pi Zero W running a SeedSigner OS dev image whose kernel has `/dev/vcio`, with the
+usual display and buttons. The app is the same as the ESP32-P4's, on CPython. SHRINCS signs on
+the Pi's GPU (the VideoCore IV's QPUs), and on the ARM alone when the GPU is not there or
+fails; both give the same signatures. In the app, SHRINCS takes about 0.38 s on the GPU with
+the progress bar (2.9 s on the ARM alone), and P-521 about 56 ms.
+
+```bash
+scripts/fetch_builder.sh
+scripts/fetch_deps.sh
+scripts/build_pi.sh                       # the signer and the display module
+scripts/deploy_pi.sh seedsigner           # the Pi's ssh host; restarts the app
+scripts/deploy_pi.sh seedsigner --revert  # back to the image's own app
+```
+
+`scripts/build_pi.sh` needs
+[seedsigner-raspi-lvgl](https://github.com/kdmukAI-bot/seedsigner-raspi-lvgl) beside this
+folder and its SDK image (its `docker/build_sdk_image.sh`). The display module is
+seedsigner-raspi-lvgl with `firmware/raspi-lvgl.patch`, built from the ESP32-P4 firmware's
+screens. The deploy writes only under `/mnt/data/seedsigner`, where the image's `/start.sh`
+looks for an app before it runs its own.
+
+To check the Pi without touching it:
+
+```bash
+# Keys and signatures, byte for byte against the desktop (P2MR_GPU=0: the ARM alone)
+scripts/pi_sign_compare.sh seedsigner 24
+
+# The regtest check with the app on the Pi as the signer
+PYTHONPATH=build/deps/embit/src .venv/bin/python tests/regtest.py pi:seedsigner
+
+# Signing times in the app, with the screens it shows
+.venv/bin/python scripts/pi_timing.py seedsigner
+```
+
+`native/pi/` comes from pq-sig-bench (MIT), except `openssl/sha256-armv4.S`, which is
+OpenSSL's (Apache-2.0).
 
 ## The wallet page
 

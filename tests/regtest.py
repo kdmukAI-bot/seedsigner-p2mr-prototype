@@ -8,7 +8,8 @@ Needs scripts/build_desktop.sh and both Docker images (see the README). Run it w
 PYTHONPATH=build/deps/embit/src from the project's root.
 
 With a serial port as its argument, the app on that board signs instead of signer.py, and
-the psbts travel both ways as the text of QR codes (tests/board.py).
+the psbts travel both ways as the text of QR codes (tests/board.py). With pi:HOST, the app
+on the Raspberry Pi Zero W at ssh host HOST does (tests/pi_board.py).
 """
 import hashlib
 import json
@@ -40,7 +41,11 @@ FAUCET_ADDRESS = bech32.encode("bcrt", 0, FAUCET_SCRIPT.data[2:])
 board = None
 if sys.argv[1:]:
     from board import Board, from_ur
-    board = Board(sys.argv[1])
+    if sys.argv[1].startswith("pi:"):
+        from pi_board import PiBoard
+        board = PiBoard(sys.argv[1][3:])
+    else:
+        board = Board(sys.argv[1])
 
 
 def run(*args, ok=True, env=None):

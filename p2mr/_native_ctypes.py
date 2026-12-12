@@ -1,8 +1,13 @@
-"""CPython bindings for the desktop build of native/ (see native/p2mr_signer.h)."""
+"""CPython bindings for the desktop and Raspberry Pi Zero W builds of native/ (see
+native/p2mr_signer.h)."""
 import ctypes
 import os
 
-_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "desktop", "libp2mr_signer.so")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# On the Raspberry Pi Zero W, scripts/deploy_pi.sh puts the library in this folder
+_PATH = os.path.join(_HERE, "libp2mr_signer.so")
+if not os.path.exists(_PATH):
+    _PATH = os.path.join(_HERE, "..", "build", "desktop", "libp2mr_signer.so")
 _lib = ctypes.CDLL(os.environ.get("P2MR_SIGNER_LIB", _PATH))
 
 _PROGRESS = ctypes.CFUNCTYPE(None, ctypes.c_uint16, ctypes.c_void_p)

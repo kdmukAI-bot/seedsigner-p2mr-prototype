@@ -1,0 +1,199 @@
+diff --git a/native/python_bindings/lvgl_runtime.cpp b/native/python_bindings/lvgl_runtime.cpp
+index eafcf3a..34d1da9 100644
+--- a/native/python_bindings/lvgl_runtime.cpp
++++ b/native/python_bindings/lvgl_runtime.cpp
+@@ -182,6 +182,10 @@ static void ensure_lvgl_runtime() {
+     // configured later by the Python runtime via set_screensaver_timeout().
+     overlay_manager_init();
+ 
++    // The loading screen's progress bar timer (screens.cpp). The pump thread starts
++    // below, so nothing else runs LVGL yet and this needs no lock.
++    loading_spinner_progress_init();
++
+     s_last_tick_ms = now_ms();
+     s_lvgl_inited = true;
+ 
+diff --git a/native/python_bindings/module.cpp b/native/python_bindings/module.cpp
+index 45d278c..980be56 100644
+--- a/native/python_bindings/module.cpp
++++ b/native/python_bindings/module.cpp
+@@ -61,6 +61,7 @@ static PyMethodDef methods[] = {
+     {"qr_display_is_tip_active", py_qr_display_is_tip_active, METH_NOARGS, "True while the QR brightness tip/panel is up; the animation driver holds while true."},
+     {"opening_splash_screen", py_opening_splash_screen, METH_VARARGS, "Build the opening splash (optional cfg localizes version/sponsor + toggles partner logos); emits button_selected(-1, 'splash_complete') on completion."},
+     {"loading_spinner_screen", py_loading_spinner_screen, METH_VARARGS, "Build the self-animating loading spinner (optional cfg {'text':...}); pure builder, fire-and-forget — no result, torn down when the next screen loads."},
++    {"loading_spinner_set_progress", py_loading_spinner_set_progress, METH_VARARGS, "loading_spinner_set_progress(percent): advance the progress bar of a live loading_spinner_screen built with cfg 'progress'. Only posts the percentage; a 100 ms LVGL timer puts the latest one on the screen. No-op unless such a screen is showing."},
+     {"psbt_overview_screen", py_psbt_overview_screen, METH_VARARGS, "Build the animated PSBT transaction-overview pictogram (inputs->center bar->destinations) + BtcAmount headline; result is button_selected (Review details) or back."},
+     {"psbt_address_details_screen", py_psbt_address_details_screen, METH_VARARGS, "Build the per-recipient address-review screen (amount over the full wrapped address; cfg requires 'address'); result is button_selected or back."},
+     {"psbt_change_details_screen", py_psbt_change_details_screen, METH_VARARGS, "Build the change/self-receive review screen (amount + address-type label + address + optional 'Address verified!'; cfg requires 'address'); result is button_selected or back."},
+diff --git a/native/python_bindings/module_internal.h b/native/python_bindings/module_internal.h
+index df82143..62a10c6 100644
+--- a/native/python_bindings/module_internal.h
++++ b/native/python_bindings/module_internal.h
+@@ -164,6 +164,19 @@ PyObject *py_io_test_set_capture_state(PyObject *self, PyObject *args);
+ // io_test_screen camera plane (SCREENS-9): report the square side + blit a host still.
+ PyObject *py_io_test_get_camera_plane_dims(PyObject *self, PyObject *args);
+ PyObject *py_io_test_blit_camera(PyObject *self, PyObject *args);
++// The SHRINCS and P-521 prototype builds this module from the ESP32-P4 firmware's
++// screens, which predate io_test's camera plane. screens.cpp stands in for its two
++// functions with a plane that is never there, so the I/O self-test's camera grab shows
++// nothing.
++extern "C" void io_test_get_camera_plane_dims(int *width, int *height);
++extern "C" void io_test_blit_camera(const uint8_t *rgb565, size_t nbytes);
++// loading_spinner_screen companion (the prototype's progress bar): post a percentage,
++// which a 100 ms LVGL timer puts on the screen. loading_spinner_progress_init() creates
++// the timer (ensure_lvgl_runtime); loading_spinner_progress_clear() drops a percentage
++// posted for the screen that a new one replaces.
++PyObject *py_loading_spinner_set_progress(PyObject *self, PyObject *args);
++void loading_spinner_progress_init();
++void loading_spinner_progress_clear();
+ PyObject *py_debug_last_path(PyObject *self, PyObject *args);
+ // Mark a successful build in the shared _debug_last_path breadcrumb (for peer
+ // subsystems whose builders live outside screens.cpp, e.g. camera_preview.cpp).
+diff --git a/native/python_bindings/screens.cpp b/native/python_bindings/screens.cpp
+index d63bd30..2c8b007 100644
+--- a/native/python_bindings/screens.cpp
++++ b/native/python_bindings/screens.cpp
+@@ -29,6 +29,7 @@
+ #include "seedsigner.h"
+ #include "locale_picker.h"  // locale_picker_set_image_provider (endonym-image rows)
+ 
++#include <atomic>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -121,6 +122,11 @@ static void validate_button_list_cfg(PyObject *cfg) {
+     }
+ }
+ 
++// Call it before taking the LVGL lock, never under it. json.dumps runs Python code, in
++// which the interpreter can hand the GIL to another thread. If that thread then waits for
++// the LVGL lock while this one waits for the GIL, both stop for good, and so does the
++// display thread. The SHRINCS and P-521 prototype's app hung that way on the Raspberry Pi
++// Zero W while it built a screen: two threads waited for s_lvgl_mtx and two for the GIL.
+ static std::string py_cfg_to_json(PyObject *cfg) {
+     PyObject *json_mod = PyImport_ImportModule("json");
+     if (!json_mod) {
+@@ -181,8 +187,10 @@ static PyObject *build_screen_required_cfg(PyObject *args, const char *name, scr
+ 
+     try {
+         require_lvgl_runtime();
+-        LvglLockGuard _lvgl_guard;
++        // Before the lock: see py_cfg_to_json()
+         std::string cfg_json = py_cfg_to_json(cfg);
++        LvglLockGuard _lvgl_guard;
++        loading_spinner_progress_clear();
+         fn((void *)cfg_json.c_str());
+         s_last_path = "compiled";
+     } catch (const std::exception &e) {
+@@ -207,13 +215,12 @@ static PyObject *build_screen_optional_cfg(PyObject *args, const char *name, scr
+ 
+     try {
+         require_lvgl_runtime();
++        // Before the lock: see py_cfg_to_json()
++        const bool has_cfg = cfg && cfg != Py_None;
++        std::string cfg_json = has_cfg ? py_cfg_to_json(cfg) : std::string();
+         LvglLockGuard _lvgl_guard;
+-        if (cfg && cfg != Py_None) {
+-            std::string cfg_json = py_cfg_to_json(cfg);
+-            fn((void *)cfg_json.c_str());
+-        } else {
+-            fn(NULL);
+-        }
++        loading_spinner_progress_clear();
++        fn(has_cfg ? (void *)cfg_json.c_str() : NULL);
+         s_last_path = "compiled";
+     } catch (const std::exception &e) {
+         PyErr_SetString(PyExc_RuntimeError, e.what());
+@@ -363,6 +370,44 @@ SCREEN_BINDING_OPTIONAL_CFG(opening_splash_screen)
+ // seedsigner/docs/architecture/loading-screen-native-integration.md.
+ SCREEN_BINDING_OPTIONAL_CFG(loading_spinner_screen)
+ 
++// The loading screen's progress bar, for the SHRINCS and P-521 prototype: the ESP32-P4
++// firmware's mechanism (its display_manager.cpp). The binding only posts the percentage,
++// and an LVGL timer on the pump thread puts the latest one on the screen. The signer
++// reports progress from the app's thread while it signs; taking the LVGL lock there would
++// make it wait for frames to finish drawing.
++static std::atomic<int> s_spinner_progress{-1};
++
++static void spinner_progress_timer_cb(lv_timer_t *timer) {
++    (void)timer;
++    int percent = s_spinner_progress.exchange(-1);
++    if (percent >= 0) {
++        loading_spinner_set_progress(percent);
++    }
++}
++
++// Every frame of the bar costs the signer drawing time on the Pi Zero's one core, so the
++// bar moves about 10 times a second, as on the ESP32-P4.
++void loading_spinner_progress_init() {
++    s_spinner_progress.store(-1);
++    lv_timer_create(spinner_progress_timer_cb, 100, NULL);
++}
++
++void loading_spinner_progress_clear() {
++    s_spinner_progress.store(-1);
++}
++
++// loading_spinner_set_progress(percent: int) -> None. Advance the progress bar on the
++// live loading screen. Does nothing unless one is showing that was built with "progress".
++PyObject *py_loading_spinner_set_progress(PyObject *self, PyObject *args) {
++    (void)self;
++    int percent = 0;
++    if (!PyArg_ParseTuple(args, "i", &percent)) {
++        return NULL;
++    }
++    s_spinner_progress.store(percent < 0 ? 0 : percent);
++    Py_RETURN_NONE;
++}
++
+ // --- PSBT transaction review ----------------------------------------------
+ // The native screens SeedSigner's PSBT-review flow walks through, each emitting
+ // button_selected (back = index 1000) like the other button-list screens. They follow
+@@ -542,9 +587,9 @@ PyObject *py_button_list_screen(PyObject *self, PyObject *args) {
+     try {
+         validate_button_list_cfg(cfg);
+         require_lvgl_runtime();
+-        LvglLockGuard _lvgl_guard;
+-
++        // Before the lock: see py_cfg_to_json()
+         std::string cfg_json = py_cfg_to_json(cfg);
++        LvglLockGuard _lvgl_guard;
+         button_list_screen((void *)cfg_json.c_str());
+         s_last_path = "compiled";
+     } catch (const std::exception &e) {
+@@ -579,6 +624,8 @@ PyObject *py_settings_locale_picker_screen(PyObject *self, PyObject *args) {
+ 
+     try {
+         require_lvgl_runtime();
++        // Before the lock: see py_cfg_to_json()
++        std::string cfg_json = py_cfg_to_json(cfg);
+         LvglLockGuard _lvgl_guard;
+ 
+         // Point the picker's endonym-image provider at the filesystem pack store —
+@@ -598,7 +645,6 @@ PyObject *py_settings_locale_picker_screen(PyObject *self, PyObject *args) {
+         picker_ctx.font_dir = font_dir;
+         locale_picker_set_image_provider(fs_pack_provider, &picker_ctx);
+ 
+-        std::string cfg_json = py_cfg_to_json(cfg);
+         settings_locale_picker_screen((void *)cfg_json.c_str());
+         s_last_path = "compiled";
+     } catch (const std::exception &e) {
+@@ -714,6 +760,18 @@ PyObject *py_io_test_set_capture_state(PyObject *self, PyObject *args) {
+     Py_RETURN_NONE;
+ }
+ 
++// Stand-ins for the screens' io_test camera plane, which the ESP32-P4 firmware's screens
++// predate (see module_internal.h): no plane, so nothing is blitted.
++extern "C" void io_test_get_camera_plane_dims(int *width, int *height) {
++    *width = 0;
++    *height = 0;
++}
++
++extern "C" void io_test_blit_camera(const uint8_t *rgb565, size_t nbytes) {
++    (void)rgb565;
++    (void)nbytes;
++}
++
+ // io_test_get_camera_plane_dims() -> int
+ // The centered-square camera plane's side (width == height) behind the io_test chrome;
+ // the host center-crops its still to side x side before io_test_blit_camera(). Returns 0
