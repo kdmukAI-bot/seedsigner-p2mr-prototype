@@ -31,8 +31,13 @@ uint64_t sha2_256_compress_count = 0; /* instrumentation */
           (ror32(xe, 17) ^ ror32(xe, 19) ^ (xe >> 10));     \
   }
 
-#ifndef P2MR_HARDWARE_SHA256 /* esp32/sha256_hardware.c replaces it */
+#ifdef P2MR_HARDWARE_SHA256
+/* esp32/sha256_hardware.c has sha2_256_compress(); this one hashes in plain C on the
+ * second core */
+void sha2_256_compress_soft(void *v)
+#else
 void sha2_256_compress(void *v)
+#endif
 {
   /* 4.2.2 SHA-224 and SHA-256 Constants */
 
@@ -140,7 +145,6 @@ void sha2_256_compress(void *v)
   sp[6] = rev8_be32(sp[6] + g);
   sp[7] = rev8_be32(sp[7] + h);
 }
-#endif
 
 /* initialize */
 

@@ -1,7 +1,7 @@
 """
-Runs on the board through its serial console (scripts/device_check.sh), and on the desktop.
-Every line that starts with "=" has to be the same on both. The randomness is fixed here
-only so that the signatures can be compared.
+Runs on the board through its serial console (scripts/device_check.sh), and on the
+desktop. Every line that starts with "=" has to be the same on both. The randomness is
+fixed here only so that the signatures can be compared.
 """
 import gc
 import time
@@ -88,6 +88,10 @@ for kind in (SIGNATURE_TYPE__P521, SIGNATURE_TYPE__SHRINCS):
     print("=", kind, "valid:", bool(ok))
     stack_left()
 print("  progress calls: %d, last %s" % (len(calls), calls[-1] if calls else None))
+
+# The address keeps some of the work from deriving its key. Signing must not depend on it.
+args = (address._shrincs_seckey, msg, b"\x42" * 16)
+print("= same without the saved leaves:", timed("sign shrincs without them", native.shrincs_sign, *args) == sig)
 
 # The real path, with the hardware's own randomness
 first = tx.sign(SIGNATURE_TYPE__P521).serialize()

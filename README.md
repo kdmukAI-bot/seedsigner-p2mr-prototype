@@ -63,6 +63,7 @@ scripts/fetch_builder.sh
 scripts/fetch_deps.sh
 scripts/build_desktop.sh
 scripts/test.sh
+make -C native field-check   # the P-521 field code against mbedTLS's own functions
 
 docker build -t p2mr-node -f docker/node.Dockerfile docker
 docker build -t p2mr-coordinator -f docker/coordinator.Dockerfile .
@@ -102,6 +103,10 @@ scripts/build_firmware.sh
 scripts/flash.sh $PORT
 ```
 
+The signer uses both of the chip's cores. `P2MR_CORES=1 scripts/build_firmware.sh` keeps all of
+its work on MicroPython's core and leaves the other one to the display. Signing then takes longer:
+about 2.1 s instead of 1.4 s with SHRINCS, and 94 ms instead of 53 ms with P-521.
+
 This build starts with P2MR on and the Bitcoin network set to testnet; P2MR is not available on
 mainnet. A seed's options have a "P2MR wallet" entry, and scanning a P2MR psbt starts the signing
 flow.
@@ -114,6 +119,9 @@ python3 -m venv .venv && .venv/bin/pip install pyserial pillow
 # Keys and signatures, byte for byte against the desktop, with timings
 scripts/device_check.sh $PORT .venv/bin/python
 
+# More keys and signatures against the desktop's (24 cases); reset the board afterward
+scripts/sign_compare.sh $PORT 24 .venv/bin/python
+
 # The regtest check with the app on the board as the signer
 PYTHONPATH=build/deps/embit/src .venv/bin/python tests/regtest.py $PORT
 
@@ -123,6 +131,20 @@ PYTHONPATH=build/deps/embit/src .venv/bin/python tests/board.py $PORT unsigned.p
 
 These hand the app the text of the QR codes and press its buttons from a script. They do not
 test the camera or the touch screen.
+
+The signing times here and in `docs/ux-proposal.md` come from these scripts, which reset the
+board before each boot's runs:
+
+```bash
+# Deriving an address, and SHRINCS signing with and without the progress bar (3 boots)
+.venv/bin/python scripts/time_boots.py $PORT 3
+
+# SHRINCS key generation and signing, without the progress bar
+.venv/bin/python scripts/time_ops.py $PORT
+
+# P-521, behind each screen the app can show while it signs (3 boots, 5 runs each)
+.venv/bin/python scripts/time_p521.py $PORT 3
+```
 
 ## The wallet page
 

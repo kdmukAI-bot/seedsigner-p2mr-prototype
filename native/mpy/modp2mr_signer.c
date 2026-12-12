@@ -22,18 +22,25 @@ static void check_result(int code) {
     }
 }
 
+/*
+ * shrincs_keygen(seed, depth) returns the secret key, the public key, and the top
+ * leaves.
+ */
 static mp_obj_t mod_shrincs_keygen(mp_obj_t seed_in, mp_obj_t depth_in) {
     const uint8_t *seed = get_exact(seed_in, P2MR_SHRINCS_SEED_SIZE);
     mp_int_t depth = mp_obj_get_int(depth_in);
     if (depth < 0 || depth > 255) {
         mp_raise_ValueError(MP_ERROR_TEXT("depth"));
     }
-    vstr_t seckey, pubkey;
+    vstr_t seckey, pubkey, top_leaves;
     vstr_init_len(&seckey, P2MR_SHRINCS_SECKEY_SIZE);
     vstr_init_len(&pubkey, P2MR_SHRINCS_PUBKEY_SIZE);
-    check_result(p2mr_shrincs_keygen(seed, (uint8_t)depth, (uint8_t *)seckey.buf, (uint8_t *)pubkey.buf));
-    mp_obj_t items[] = {mp_obj_new_bytes_from_vstr(&seckey), mp_obj_new_bytes_from_vstr(&pubkey)};
-    return mp_obj_new_tuple(2, items);
+    vstr_init_len(&top_leaves, P2MR_SHRINCS_TOP_LEAVES_SIZE);
+    check_result(p2mr_shrincs_keygen(seed, (uint8_t)depth, (uint8_t *)seckey.buf, (uint8_t *)pubkey.buf,
+                                     (uint8_t *)top_leaves.buf));
+    mp_obj_t items[] = {mp_obj_new_bytes_from_vstr(&seckey), mp_obj_new_bytes_from_vstr(&pubkey),
+                        mp_obj_new_bytes_from_vstr(&top_leaves)};
+    return mp_obj_new_tuple(3, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(mod_shrincs_keygen_obj, mod_shrincs_keygen);
 
@@ -60,7 +67,10 @@ static void on_progress(uint16_t permille, void *userdata) {
     }
 }
 
-/* shrincs_sign(seckey, msg, opt_rand=None, progress=None), positional only */
+/*
+ * shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None), with
+ * positional arguments only.
+ */
 static mp_obj_t mod_shrincs_sign(size_t n_args, const mp_obj_t *args) {
     const uint8_t *seckey = get_exact(args[0], P2MR_SHRINCS_SECKEY_SIZE);
     mp_buffer_info_t msg;
@@ -71,17 +81,22 @@ static mp_obj_t mod_shrincs_sign(size_t n_args, const mp_obj_t *args) {
     }
     progress_t progress = {n_args > 3 ? args[3] : mp_const_none, MP_OBJ_NULL};
     p2mr_progress_cb callback = progress.callback == mp_const_none ? NULL : on_progress;
+    const uint8_t *top_leaves = NULL;
+    if (n_args > 4 && args[4] != mp_const_none) {
+        top_leaves = get_exact(args[4], P2MR_SHRINCS_TOP_LEAVES_SIZE);
+    }
 
     vstr_t sig;
     vstr_init_len(&sig, P2MR_SHRINCS_SIG_SIZE);
-    int code = p2mr_shrincs_sign(seckey, msg.buf, msg.len, opt_rand, callback, &progress, (uint8_t *)sig.buf);
+    int code = p2mr_shrincs_sign(seckey, msg.buf, msg.len, opt_rand, top_leaves, callback, &progress,
+                                 (uint8_t *)sig.buf);
     if (progress.exception != MP_OBJ_NULL) {
         nlr_raise(progress.exception);
     }
     check_result(code);
     return mp_obj_new_bytes_from_vstr(&sig);
 }
-static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mod_shrincs_sign_obj, 2, 4, mod_shrincs_sign);
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mod_shrincs_sign_obj, 2, 5, mod_shrincs_sign);
 
 /* shrincs_verify(pubkey, msg, sig, ctx=b"") */
 static mp_obj_t mod_shrincs_verify(size_t n_args, const mp_obj_t *args) {
@@ -126,6 +141,27 @@ static mp_obj_t mod_p521_sign(mp_obj_t seckey_in, mp_obj_t msg_in, mp_obj_t aux_
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(mod_p521_sign_obj, mod_p521_sign);
 
+static mp_obj_t mod_p521_keypair(mp_obj_t seckey_in) {
+    vstr_t keypair;
+    const uint8_t *seckey = get_exact(seckey_in, P2MR_P521_SECKEY_SIZE);
+    vstr_init_len(&keypair, P2MR_P521_KEYPAIR_SIZE);
+    check_result(p2mr_p521_keypair(seckey, (uint8_t *)keypair.buf));
+    return mp_obj_new_bytes_from_vstr(&keypair);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(mod_p521_keypair_obj, mod_p521_keypair);
+
+static mp_obj_t mod_p521_sign_keypair(mp_obj_t keypair_in, mp_obj_t msg_in, mp_obj_t aux_in) {
+    const uint8_t *keypair = get_exact(keypair_in, P2MR_P521_KEYPAIR_SIZE);
+    const uint8_t *aux = get_exact(aux_in, 32);
+    mp_buffer_info_t msg;
+    mp_get_buffer_raise(msg_in, &msg, MP_BUFFER_READ);
+    vstr_t sig;
+    vstr_init_len(&sig, P2MR_P521_SIG_SIZE);
+    check_result(p2mr_p521_sign_keypair(keypair, msg.buf, msg.len, aux, (uint8_t *)sig.buf));
+    return mp_obj_new_bytes_from_vstr(&sig);
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(mod_p521_sign_keypair_obj, mod_p521_sign_keypair);
+
 static mp_obj_t mod_p521_verify(mp_obj_t pubkey_in, mp_obj_t msg_in, mp_obj_t sig_in) {
     mp_buffer_info_t pubkey, msg, sig;
     mp_get_buffer_raise(pubkey_in, &pubkey, MP_BUFFER_READ);
@@ -145,6 +181,8 @@ static const mp_rom_map_elem_t p2mr_signer_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_p521_seckey), MP_ROM_PTR(&mod_p521_seckey_obj)},
     {MP_ROM_QSTR(MP_QSTR_p521_pubkey), MP_ROM_PTR(&mod_p521_pubkey_obj)},
     {MP_ROM_QSTR(MP_QSTR_p521_sign), MP_ROM_PTR(&mod_p521_sign_obj)},
+    {MP_ROM_QSTR(MP_QSTR_p521_keypair), MP_ROM_PTR(&mod_p521_keypair_obj)},
+    {MP_ROM_QSTR(MP_QSTR_p521_sign_keypair), MP_ROM_PTR(&mod_p521_sign_keypair_obj)},
     {MP_ROM_QSTR(MP_QSTR_p521_verify), MP_ROM_PTR(&mod_p521_verify_obj)},
 };
 static MP_DEFINE_CONST_DICT(p2mr_signer_globals, p2mr_signer_globals_table);

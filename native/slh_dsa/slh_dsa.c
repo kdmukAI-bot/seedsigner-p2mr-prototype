@@ -14,6 +14,15 @@
 #define CONFIG_FREERTOS_UNICORE 1
 
 #include <sdkconfig.h>
+#ifdef P2MR_DUAL_CORE
+#include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#endif
+#ifdef P2MR_PIE
+#include "esp32/sha256_pie.h"
+#endif
 #ifndef CONFIG_FREERTOS_UNICORE
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -208,7 +217,13 @@ static void slhi_progress(slh_var_t *var, uint32_t hashes)
     return;
   }
   var->prog_done += hashes;
+#ifdef P2MR_DUAL_CORE
+  percent = (uint32_t)((uint64_t)(var->prog_done +
+                                  (var->prog_extra != NULL ? *var->prog_extra : 0)) *
+                       100 / var->prog_total);
+#else
   percent = (uint32_t)((uint64_t)var->prog_done * 100 / var->prog_total);
+#endif
   if (percent > var->prog_percent)
   {
     var->prog_percent = percent;
@@ -282,6 +297,17 @@ static void slh_wots_pkgen_chains(slh_var_t *var, uint8_t *tmp, uint32_t len,
 
 #endif /* !CONFIG_FREERTOS_UNICORE */
 
+#ifdef P2MR_PROFILE
+#include <stdio.h>
+#include "esp_cpu.h"
+extern uint32_t p2mr_prof[3];
+#endif
+
+#ifdef P2MR_HARDWARE_SHA256
+/* slh_sha2.c: the WOTS+ chains of one key on the ESP32's SHA unit */
+int slh_sha2_256_wots_pkgen(slh_var_t *var, uint8_t *tmp, uint32_t len, uint32_t w1);
+#endif
+
 static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z)
 {
   const slh_param_t *prm = var->prm;
@@ -317,12 +343,17 @@ static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z
 #ifndef CONFIG_FREERTOS_UNICORE
       slh_wots_pkgen_chains(var, tmp, len, w1);
 #else
-      sk = tmp;
-      for (k = 0; k < len; k++)
+#ifdef P2MR_HARDWARE_SHA256
+      if (!slh_sha2_256_wots_pkgen(var, tmp, len, w1))
+#endif
       {
-        adrs_set_chain_address(var, k);
-        prm->wots_chain(var, sk, w1);
-        sk += n;
+        sk = tmp;
+        for (k = 0; k < len; k++)
+        {
+          adrs_set_chain_address(var, k);
+          prm->wots_chain(var, sk, w1);
+          sk += n;
+        }
       }
 #endif
       adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_PK);
@@ -486,12 +517,21 @@ static int slhi_ht_verify(slh_var_t *var, const uint8_t *m, const uint8_t *sig_h
 /* === Computes the root of a Merkle subtree of FORS public values. */
 /* Algorithm 15: slhi_fors_node(SK.seed, i, z, PK.seed, ADRS) */
 
+#ifdef P2MR_HARDWARE_SHA256
+/* slh_sha2.c: two FORS leaves at a time on the ESP32's SHA unit */
+int slh_sha2_256_fors_leaves(slh_var_t *var, uint8_t *leaf_a, uint8_t *leaf_b,
+                             uint32_t i);
+#endif
+
 static void slhi_fors_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z)
 {
   const slh_param_t *prm = var->prm;
   uint8_t h[SLH_MAX_A][SLH_MAX_N], *h0;
   uint32_t j, k;
   int p;
+#ifdef P2MR_HARDWARE_SHA256
+  int paired = 0; /* this leaf was computed with the one before it */
+#endif
 
   p = -1;
   i <<= z;
@@ -501,6 +541,20 @@ static void slhi_fors_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z
     adrs_set_tree_index(var, i);
     h0 = p >= 0 ? h[p] : node;
     p++;
+#ifdef P2MR_HARDWARE_SHA256
+    /* An even leaf brings the odd one after it, into the slot that the odd one's turn
+     * gives it (h[p]); neither has a node to merge before the odd one's turn */
+    if (paired)
+    {
+      paired = 0;
+    }
+    else if ((j & 1) == 0 && j + 1 < (1u << z) &&
+             slh_sha2_256_fors_leaves(var, h0, h[p], i))
+    {
+      paired = 1;
+    }
+    else
+#endif
     prm->fors_hash(var, h0, 1);
 
     /* this slhi_fors_node() implementation is non-recursive */
@@ -677,6 +731,10 @@ size_t slh_pk_sz(const slh_param_t *prm) { return 2 * prm->n; }
 /* Return private (signing) key size in bytes for parameter set *prm. */
 size_t slh_sk_sz(const slh_param_t *prm) { return 4 * prm->n; }
 
+#ifdef P2MR_DUAL_CORE
+static int p2mr_keygen_root_two_cores(slh_var_t *var, uint8_t *root, uint8_t *leaves_out);
+#endif
+
 /* === Generates an SLH-DSA key pair. */
 /* Algorithm 18: slh_keygen_internal(SK.seed, SK.prf, PK.seed) */
 
@@ -697,6 +755,9 @@ int slh_keygen_internal(uint8_t *sk, uint8_t *pk, const uint8_t *sk_seed,
   adrs_zero(&var);
   adrs_set_layer_address(&var, prm->d - 1);
   memcpy(pk, pk_seed, n);              /* PK.seed in pk */
+#ifdef P2MR_DUAL_CORE
+  if (!p2mr_keygen_root_two_cores(&var, pk + n, top_leaves_out))
+#endif
   slhi_xmss_node(&var, pk + n, 0, prm->hp); /* PK.root in pk (compute) */
   memcpy(sk + 3 * n, pk + n, n);       /* PK.root in sk */
 
@@ -750,6 +811,470 @@ static void slhi_split_digest(uint64_t *i_tree, uint32_t *i_leaf,
   *i_leaf &= (1 << prm->hp) - 1;
 }
 
+#ifdef P2MR_DUAL_CORE
+/*
+ * Signing on both cores of the ESP32-P4. The first core is the caller's and holds the SHA
+ * unit; the second must not touch the unit, and hashes in the PIE (P2MR_PIE, four hashes
+ * at a time, sha256_pie.c) or in plain C.
+ *
+ * The work that doesn't depend on the message comes first, shared through two queues:
+ *
+ * - The hypertree's leaves (WOTS+ public keys), in groups of 4, for every layer whose
+ *   leaves aren't saved from key generation. The first core takes these first: the unit
+ *   is fastest at WOTS+ chains. With the PIE, the second core takes them after FORS.
+ * - FORS, in (tree, height) units, largest first. The second core takes these first.
+ *
+ * Then the first core builds the hypertree's authentication paths from the leaves, and
+ * the FORS public key and the WOTS+ signatures follow. The signature is the same as on
+ * one core.
+ */
+#define P2MR_FORS_UNITS (SLH_MAX_K * (SLH_MAX_A + 1))
+#define P2MR_MAX_D 22
+#define P2MR_GROUP 4 /* leaves per group */
+
+typedef struct
+{
+  slh_var_t var;                       /* the second core's copy of the context */
+  uint8_t *sf;                         /* the FORS signature */
+  uint32_t vi[SLH_MAX_K];              /* the leaf of each FORS tree */
+  uint16_t units[P2MR_FORS_UNITS];     /* (tree << 8) | height; height a: the secret */
+  uint32_t n_units;
+  volatile uint32_t next;              /* the next unit to take */
+  /* Hypertree leaves: those of layer layer0 + j at leaves + j * 2^hp * n, for j below
+   * n_layers. trees[j] and own[j] are that layer's tree and the signature's leaf in
+   * it. */
+  uint8_t *leaves;
+  uint32_t n_layers;
+  uint32_t layer0;
+  uint64_t trees[P2MR_MAX_D];
+  uint32_t own[P2MR_MAX_D];
+  uint32_t n_groups;
+  volatile uint32_t next_group;        /* the next group of leaves to take */
+  volatile uint32_t second_hashes;     /* the second core's hashes so far */
+  SemaphoreHandle_t finished;
+} p2mr_fors_pool_t;
+
+static p2mr_fors_pool_t p2mr_pool; /* one signature at a time: the SHA unit is held */
+
+#ifdef P2MR_PROFILE
+/* Microseconds in the two-core work, from its start: [0] the second core's FORS done,
+ * [1] its leaves done, [2] the first core's leaves done, [3] its FORS done, [4] the wait
+ * over, [5] the paths done, [6] the end; [7] groups and [8] units the second core took */
+#include "esp_timer.h" /* one clock for both cores; each core has its own cycle count */
+static volatile uint32_t p2mr_t[9], p2mr_t_start;
+#define P2MR_MARK(i) (p2mr_t[i] = (uint32_t)esp_timer_get_time() - p2mr_t_start)
+#else
+#define P2MR_MARK(i) ((void)0)
+#endif
+
+/* The FORS address of the one-core path, with the tree and key pair of this signature */
+static void p2mr_fors_adrs(slh_var_t *var, uint64_t i_tree, uint32_t i_leaf)
+{
+  adrs_zero(var);
+  adrs_set_tree_address(var, i_tree);
+  adrs_set_type_and_clear_not_kp(var, ADRS_FORS_TREE);
+  adrs_set_key_pair_address(var, i_leaf);
+}
+
+/* One unit of slhi_fors_sign(); returns the hashes it counts for the progress bar */
+static uint32_t p2mr_fors_unit(slh_var_t *var, p2mr_fors_pool_t *pool, uint32_t unit)
+{
+  const slh_param_t *prm = var->prm;
+  const size_t n = prm->n;
+  const uint32_t i = unit >> 8, j = unit & 0xff;
+  uint8_t *sf = pool->sf + i * n * (1 + prm->a);
+
+  if (j == prm->a)
+  {
+    /* fors_SKgen() */
+    adrs_set_tree_index(var, (i << prm->a) + pool->vi[i]);
+    prm->fors_hash(var, sf, 0);
+    return 0;
+  }
+  slhi_fors_node(var, sf + n * (1 + j), (i << (prm->a - j)) + ((pool->vi[i] >> j) ^ 1), j);
+  return slhi_fors_hashes(j);
+}
+
+/* The address of hypertree layer j, as slhi_ht_sign() sets it */
+static void p2mr_ht_layer_adrs(slh_var_t *var, uint32_t j, uint64_t tree)
+{
+  if (j == 0)
+  {
+    adrs_zero(var);
+  }
+  else
+  {
+    adrs_set_layer_address(var, j);
+  }
+  adrs_set_tree_address(var, tree);
+}
+
+/* One leaf of the tree at var's address: slhi_xmss_node()'s WOTS+ public key, on the
+ * unit */
+static void p2mr_ht_leaf(slh_var_t *var, uint32_t kp, uint8_t *leaf)
+{
+  const slh_param_t *prm = var->prm;
+  const size_t n = prm->n;
+  const uint32_t len = get_len(prm);
+  const uint32_t w1 = (1 << prm->lg_w) - 1;
+  uint8_t tmp[SLH_MAX_LEN * SLH_MAX_N];
+  uint32_t k;
+
+  adrs_set_key_pair_address(var, kp);
+#ifdef P2MR_HARDWARE_SHA256
+  if (!slh_sha2_256_wots_pkgen(var, tmp, len, w1))
+#endif
+  {
+    for (k = 0; k < len; k++)
+    {
+      adrs_set_chain_address(var, k);
+      prm->wots_chain(var, tmp + k * n, w1);
+    }
+  }
+  adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_PK);
+  prm->h_t(var, leaf, tmp, len * n);
+}
+
+/* The leaves a group adds to the progress count: all but the signature's own leaf */
+static uint32_t p2mr_group_hashes(const p2mr_fors_pool_t *pool, uint32_t g, uint32_t per_layer)
+{
+  const uint32_t layer = g / per_layer;
+  const uint32_t first = (g % per_layer) * P2MR_GROUP;
+  const uint32_t own = pool->own[layer];
+  const uint32_t leaves = P2MR_GROUP - (own >= first && own < first + P2MR_GROUP);
+  return leaves * slhi_wots_hashes(pool->var.prm);
+}
+
+#ifdef P2MR_PIE
+/* A group of leaves on the second core, in the PIE */
+static void p2mr_group_pie(slh_var_t *var, p2mr_fors_pool_t *pool, uint32_t g,
+                           uint32_t per_layer)
+{
+  const size_t n = var->prm->n;
+  const uint32_t layer = g / per_layer;
+  const uint32_t first = (g % per_layer) * P2MR_GROUP;
+  uint8_t *base = pool->leaves + ((size_t)layer << var->prm->hp) * n;
+  uint32_t kp[P2MR_GROUP];
+  uint8_t *out[P2MR_GROUP];
+  uint8_t ac[22];
+  uint32_t l;
+
+  p2mr_ht_layer_adrs(var, pool->layer0 + layer, pool->trees[layer]);
+  adrsc_22(var, ac);
+  for (l = 0; l < P2MR_GROUP; l++)
+  {
+    kp[l] = first + l;
+    out[l] = base + (first + l) * n;
+  }
+  p2mr_pie_wots_leaves(ac, kp, out);
+}
+
+/* One FORS unit on the second core, in the PIE (the secrets, one hash each, in plain
+ * C) */
+static uint32_t p2mr_fors_unit_pie(slh_var_t *var, p2mr_fors_pool_t *pool, uint32_t unit)
+{
+  const slh_param_t *prm = var->prm;
+  const size_t n = prm->n;
+  const uint32_t i = unit >> 8, j = unit & 0xff;
+  uint8_t ac[22];
+
+  if (j == prm->a)
+  {
+    return p2mr_fors_unit(var, pool, unit);
+  }
+  adrsc_22(var, ac);
+  p2mr_pie_fors_node(ac, (i << (prm->a - j)) + ((pool->vi[i] >> j) ^ 1), j,
+                     pool->sf + i * n * (1 + prm->a) + n * (1 + j));
+  return slhi_fors_hashes(j);
+}
+#endif
+
+static void p2mr_fors_second_core(void *arg)
+{
+  p2mr_fors_pool_t *pool = (p2mr_fors_pool_t *)arg;
+  slh_var_t *var = &pool->var;
+  uint32_t u;
+
+#ifdef P2MR_PIE
+  const uint32_t per_layer = (1u << var->prm->hp) / P2MR_GROUP;
+  uint32_t g;
+
+  p2mr_pie_start(var->sha2_256_pk_seed.s, var->sk_seed);
+  while ((u = __atomic_fetch_add(&pool->next, 1, __ATOMIC_RELAXED)) < pool->n_units)
+  {
+    const uint32_t hashes = p2mr_fors_unit_pie(var, pool, pool->units[u]);
+    __atomic_fetch_add(&pool->second_hashes, hashes, __ATOMIC_RELAXED);
+#ifdef P2MR_PROFILE
+    p2mr_t[8]++;
+#endif
+  }
+  P2MR_MARK(0);
+  while (get_len(var->prm) == P2MR_PIE_WOTS_LEN && var->prm->lg_w == 4 &&
+         (g = __atomic_fetch_add(&pool->next_group, 1, __ATOMIC_RELAXED)) < pool->n_groups)
+  {
+    p2mr_group_pie(var, pool, g, per_layer);
+    __atomic_fetch_add(&pool->second_hashes, p2mr_group_hashes(pool, g, per_layer),
+                       __ATOMIC_RELAXED);
+#ifdef P2MR_PROFILE
+    p2mr_t[7]++;
+#endif
+  }
+  P2MR_MARK(1);
+  p2mr_pie_finish();
+#else
+  while ((u = __atomic_fetch_add(&pool->next, 1, __ATOMIC_RELAXED)) < pool->n_units)
+  {
+    const uint32_t hashes = p2mr_fors_unit(var, pool, pool->units[u]);
+    __atomic_fetch_add(&pool->second_hashes, hashes, __ATOMIC_RELAXED);
+  }
+#endif
+  xSemaphoreGive(pool->finished);
+  vTaskDelete(NULL);
+}
+
+/*
+ * Runs the pool's leaf groups and FORS units on both cores, and returns when all are
+ * done. The second core starts with var's address (FORS units need the FORS address).
+ * Leaves var->prog_extra set; the caller adds the second core's hashes.
+ */
+static void p2mr_two_cores_run(slh_var_t *var, p2mr_fors_pool_t *pool)
+{
+  const slh_param_t *prm = var->prm;
+  const size_t n = prm->n;
+  const uint32_t per_layer = (1u << prm->hp) / P2MR_GROUP;
+  const adrs_t start_adrs = *var->adrs;
+  uint32_t i, u, g;
+  int started;
+
+  pool->second_hashes = 0;
+#ifdef P2MR_PROFILE
+  memset((void *)p2mr_t, 0, sizeof(p2mr_t));
+  p2mr_t_start = (uint32_t)esp_timer_get_time();
+#endif
+  memcpy(&pool->var, var, sizeof(slh_var_t));
+  pool->var.adrs = &pool->var.t_adrs;
+  pool->var.prog_cb = NULL;
+  pool->var.soft_sha = 1;
+  pool->finished = xSemaphoreCreateBinary();
+  /* Priority 1, as the display task's: at the idle priority it would get only half of
+   * the core, since ESP-IDF's idle task does not yield to tasks of its own priority. The
+   * stack also holds the PIE's registers if another task on core 0 takes the PIE. */
+  started = pool->finished != NULL &&
+            xTaskCreatePinnedToCore(p2mr_fors_second_core, "p2mr_fors", 6144, pool, 1, NULL,
+                                    0) == pdPASS;
+  var->prog_extra = &pool->second_hashes;
+
+  /* The leaves, on this core and the unit */
+  while ((g = __atomic_fetch_add(&pool->next_group, 1, __ATOMIC_RELAXED)) < pool->n_groups)
+  {
+    const uint32_t layer = g / per_layer;
+    const uint32_t first = (g % per_layer) * P2MR_GROUP;
+    uint8_t *base = pool->leaves + ((size_t)layer << prm->hp) * n;
+    p2mr_ht_layer_adrs(var, pool->layer0 + layer, pool->trees[layer]);
+    for (i = first; i < first + P2MR_GROUP; i++)
+    {
+      if (i != pool->own[layer])
+      {
+        p2mr_ht_leaf(var, i, base + i * n);
+        slhi_progress(var, slhi_wots_hashes(prm));
+      }
+    }
+  }
+
+  P2MR_MARK(2);
+
+  /* What is left of FORS */
+  *var->adrs = start_adrs;
+  while ((u = __atomic_fetch_add(&pool->next, 1, __ATOMIC_RELAXED)) < pool->n_units)
+  {
+    slhi_progress(var, p2mr_fors_unit(var, pool, pool->units[u]));
+  }
+  P2MR_MARK(3);
+  if (started)
+  {
+    xSemaphoreTake(pool->finished, portMAX_DELAY);
+  }
+  P2MR_MARK(4);
+  if (pool->finished != NULL)
+  {
+    vSemaphoreDelete(pool->finished);
+  }
+}
+
+/* The leaf and tree of each hypertree layer */
+static void p2mr_ht_indices(const slh_param_t *prm, uint64_t i_tree, uint32_t i_leaf,
+                            uint64_t *trees, uint32_t *leaves)
+{
+  uint32_t j;
+  for (j = 0; j < prm->d; j++)
+  {
+    trees[j] = i_tree;
+    leaves[j] = i_leaf;
+    i_leaf = i_tree & ((1 << prm->hp) - 1);
+    i_tree >>= prm->hp;
+  }
+}
+
+/*
+ * Key generation on both cores: the top tree's leaves are shared as signing shares the
+ * hypertree's (into leaves_out when given, as the saved leaves), then this core computes
+ * the root from them. Returns 0 when it can't, and the caller computes the root on one
+ * core.
+ */
+static int p2mr_keygen_root_two_cores(slh_var_t *var, uint8_t *root, uint8_t *leaves_out)
+{
+  const slh_param_t *prm = var->prm;
+  p2mr_fors_pool_t *pool = &p2mr_pool;
+  const uint8_t *saved = var->top_leaves;
+  uint8_t *capture = var->capture_leaves;
+
+  if (prm->n != 16 || prm->hp < 2 || prm->hp > 16)
+  {
+    return 0;
+  }
+  pool->leaves = leaves_out != NULL ? leaves_out : malloc(((size_t)1 << prm->hp) * prm->n);
+  if (pool->leaves == NULL)
+  {
+    return 0;
+  }
+  pool->sf = NULL;
+  pool->n_units = 0;
+  pool->next = 0;
+  pool->n_layers = 1;
+  pool->layer0 = prm->d - 1;
+  pool->trees[0] = 0;
+  pool->own[0] = UINT32_MAX; /* no leaf to leave out */
+  pool->n_groups = (1u << prm->hp) / P2MR_GROUP;
+  pool->next_group = 0;
+  p2mr_two_cores_run(var, pool);
+  var->prog_extra = NULL;
+  var->prog_done += pool->second_hashes;
+
+  adrs_zero(var);
+  adrs_set_layer_address(var, prm->d - 1);
+  var->top_leaves = pool->leaves;
+  var->at_top_layer = 1;
+  var->capture_leaves = NULL;
+  slhi_xmss_node(var, root, 0, prm->hp);
+  var->top_leaves = saved;
+  var->at_top_layer = 0;
+  var->capture_leaves = capture;
+  if (pool->leaves != leaves_out)
+  {
+    free(pool->leaves);
+  }
+  pool->leaves = NULL;
+  return 1;
+}
+
+static size_t p2mr_sign_digest_two_cores(slh_var_t *var, uint8_t *sig, const uint8_t *md,
+                                         uint64_t i_tree, uint32_t i_leaf)
+{
+  const slh_param_t *prm = var->prm;
+  const size_t n = prm->n;
+  const size_t fors_sz = n * prm->k * (1 + prm->a);
+  const size_t wots_sz = get_len(prm) * n;
+  const size_t sx_sz = wots_sz + prm->hp * n;
+  const uint32_t per_layer = (1u << prm->hp) / P2MR_GROUP;
+  p2mr_fors_pool_t *pool = &p2mr_pool;
+  uint8_t m[SLH_MAX_N];
+  uint8_t *sh = sig + fors_sz;
+  const uint8_t *saved_leaves = var->top_leaves;
+  uint32_t i, j;
+
+  /* FORS work for both cores */
+  base_2b(pool->vi, md, prm->a, prm->k);
+  pool->n_units = 0;
+  for (j = prm->a; j-- > 0;)
+  {
+    for (i = 0; i < prm->k; i++)
+    {
+      pool->units[pool->n_units++] = (uint16_t)((i << 8) | j);
+    }
+  }
+  for (i = 0; i < prm->k; i++)
+  {
+    pool->units[pool->n_units++] = (uint16_t)((i << 8) | prm->a);
+  }
+  pool->sf = sig;
+  pool->next = 0;
+  pool->second_hashes = 0;
+
+  /* The hypertree's leaves: every layer's, except the top layer's when they are saved */
+  p2mr_ht_indices(prm, i_tree, i_leaf, pool->trees, pool->own);
+  pool->n_layers = saved_leaves != NULL ? prm->d - 1 : prm->d;
+  pool->leaves = (prm->hp >= 2 && prm->hp <= 16)
+                     ? malloc(((size_t)pool->n_layers << prm->hp) * n)
+                     : NULL;
+  if (pool->leaves == NULL)
+  {
+    pool->n_layers = 0; /* the paths are computed as on one core */
+  }
+  pool->layer0 = 0;
+  pool->n_groups = pool->n_layers * per_layer;
+  pool->next_group = 0;
+
+  p2mr_fors_adrs(var, i_tree, i_leaf);
+  p2mr_two_cores_run(var, pool);
+  p2mr_fors_adrs(var, i_tree, i_leaf);
+  var->prog_extra = NULL;
+  var->prog_done += pool->second_hashes;
+
+  /* The hypertree's authentication paths: from the leaves just computed, or (top layer)
+   * from the saved ones */
+  for (j = 0; j < prm->d; j++)
+  {
+    p2mr_ht_layer_adrs(var, j, pool->trees[j]);
+    if (j < pool->n_layers)
+    {
+      var->top_leaves = pool->leaves + ((size_t)j << prm->hp) * n;
+      var->at_top_layer = 1;
+    }
+    else
+    {
+      var->top_leaves = saved_leaves;
+      var->at_top_layer = (j == prm->d - 1);
+    }
+    for (i = 0; i < prm->hp; i++)
+    {
+      slhi_xmss_node(var, sh + j * sx_sz + wots_sz + i * n, (pool->own[j] >> i) ^ 1, i);
+    }
+  }
+  var->at_top_layer = 0;
+  var->top_leaves = saved_leaves;
+  free(pool->leaves);
+  pool->leaves = NULL;
+  P2MR_MARK(5);
+
+  /* The FORS public key, then the WOTS+ signatures up the hypertree */
+  p2mr_fors_adrs(var, i_tree, i_leaf);
+  slhi_fors_pk_from_sig(var, m, sig, md);
+  for (j = 0; j < prm->d; j++)
+  {
+    p2mr_ht_layer_adrs(var, j, pool->trees[j]);
+    adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_HASH);
+    adrs_set_key_pair_address(var, pool->own[j]);
+    slhi_wots_sign(var, sh + j * sx_sz, m);
+    if (j + 1 < prm->d)
+    {
+      slhi_xmss_pk_from_sig(var, m, pool->own[j], sh + j * sx_sz, m);
+    }
+  }
+  slhi_progress(var, 0); /* the second core's last hashes */
+  P2MR_MARK(6);
+#ifdef P2MR_PROFILE
+  printf("#INFO prof2 us: c0 fors %lu leaves %lu | c1 leaves %lu fors %lu wait %lu "
+         "paths %lu end %lu | c0 groups %lu units %lu\n",
+         (unsigned long)p2mr_t[0], (unsigned long)p2mr_t[1],
+         (unsigned long)p2mr_t[2], (unsigned long)p2mr_t[3],
+         (unsigned long)p2mr_t[4], (unsigned long)p2mr_t[5],
+         (unsigned long)p2mr_t[6], (unsigned long)p2mr_t[7],
+         (unsigned long)p2mr_t[8]);
+#endif
+  return fors_sz + prm->d * sx_sz;
+}
+#endif /* P2MR_DUAL_CORE */
+
 /* Core signing function that just takes in "digest" and an already */
 /* initialized secret key context. *sig points to signature after */
 /* randomizer.  Returns the length of |SIG_FORS + SIG_HT| written at *sig. */
@@ -764,6 +1289,12 @@ static size_t slh_sign_digest(slh_var_t *var, uint8_t *sig,
   size_t sig_sz;
 
   slhi_split_digest(&i_tree, &i_leaf, digest, var->prm);
+#ifdef P2MR_DUAL_CORE
+  if (var->prm->n == 16)
+  {
+    return p2mr_sign_digest_two_cores(var, sig, md, i_tree, i_leaf);
+  }
+#endif
 
   adrs_zero(var);
   adrs_set_tree_address(var, i_tree);
@@ -771,12 +1302,25 @@ static size_t slh_sign_digest(slh_var_t *var, uint8_t *sig,
   adrs_set_key_pair_address(var, i_leaf);
 
   /* SIG_FORS */
+#ifdef P2MR_PROFILE
+  uint32_t p2mr_c0 = esp_cpu_get_cycle_count();
+#endif
   sig_sz = slhi_fors_sign(var, sig, md);
   slhi_fors_pk_from_sig(var, pk_fors, sig, md);
+#ifdef P2MR_PROFILE
+  uint32_t p2mr_c1 = esp_cpu_get_cycle_count();
+#endif
 
   /* SIG_HT */
   sig += sig_sz;
   sig_sz += slhi_ht_sign(var, sig, pk_fors, i_tree, i_leaf);
+#ifdef P2MR_PROFILE
+  uint32_t p2mr_c2 = esp_cpu_get_cycle_count();
+  printf("#INFO prof fors %lu ht %lu tweak %lu calls %lu chains %lu\n",
+         (unsigned long)(p2mr_c1 - p2mr_c0), (unsigned long)(p2mr_c2 - p2mr_c1),
+         (unsigned long)p2mr_prof[0], (unsigned long)p2mr_prof[1], (unsigned long)p2mr_prof[2]);
+  p2mr_prof[0] = p2mr_prof[1] = p2mr_prof[2] = 0;
+#endif
 
   return sig_sz;
 }

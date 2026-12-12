@@ -11,13 +11,25 @@ OBJS := $(addprefix $(BUILD)/obj/,$(notdir $(SRCS:.c=.o)))
 VPATH := $(sort $(dir $(SRCS)))
 
 $(BUILD)/libp2mr_signer.so: $(OBJS)
-	$(CC) -shared $(EXTRA) -o $@ $^
+	$(CC) -shared $(EXTRA) $(P2MR_LDFLAGS) -o $@ $^
 
-$(BUILD)/obj/%.o: %.c Makefile sources.mk p2mr_signer.h desktop/p2mr_mbedtls_config.h
+$(BUILD)/obj/%.o: %.c Makefile sources.mk p2mr_signer.h p521_field.h p521_g_table.inc desktop/p2mr_mbedtls_config.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Compares p521_field.c's routines with mbedTLS's own (see desktop/field_check.c)
+CHECK_OBJS := $(BUILD)/obj/field_check.o \
+	$(addprefix $(BUILD)/obj/,$(MBEDTLS_SRCS:.c=.o))
+
+$(BUILD)/obj/field_check.o: p521_field.c
+
+$(BUILD)/field_check: $(CHECK_OBJS)
+	$(CC) $(EXTRA) $(P2MR_LDFLAGS) -o $@ $^
+
+field-check: $(BUILD)/field_check
+	$(BUILD)/field_check $(ROUNDS)
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: clean
+.PHONY: clean field-check

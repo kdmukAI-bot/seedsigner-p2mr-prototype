@@ -93,6 +93,9 @@ extern "C"
 
   /* compression functions */
   void sha2_256_compress(void *v);
+#ifdef P2MR_HARDWARE_SHA256
+  void sha2_256_compress_soft(void *v);
+#endif
   void sha2_512_compress(void *v);
 
 #ifdef __cplusplus

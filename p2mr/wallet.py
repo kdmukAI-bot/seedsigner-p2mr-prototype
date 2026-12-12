@@ -1,9 +1,9 @@
 """
 The P2MR addresses that a seed controls, and the keys behind them.
 
-Every address has its own keys. None of them can be derived from an xpub, so the signer has
-to export the keys of every address that the coordinator will use. An address is a tree of
-two leaves, either of which can spend:
+Every address has its own keys. None of them can be derived from an xpub, so the signer
+has to export the keys of every address that the coordinator will use. An address is a
+tree of two leaves, either of which can spend:
 
     PQC leaf (version 0xc2):  <0x01 || SHRINCS key> OP_CHECKSIG
     ECC leaf (version 0xc4):  <P-521 key> OP_CHECKSIG
@@ -91,11 +91,17 @@ class P2MRAddress:
 
         material = derive_key_material(seed_bytes, path + [b"SHRINCS"])
         shrincs_seed = _hmac_sha512(material, b"seed")[:48]
-        self._shrincs_seckey, self.shrincs_pubkey = native.shrincs_keygen(shrincs_seed, SHRINCS_TREE_DEPTH)
+        # The leaves are part of every signature, so keeping them makes signing faster
+        self._shrincs_seckey, self.shrincs_pubkey, self._shrincs_top_leaves = native.shrincs_keygen(
+            shrincs_seed, SHRINCS_TREE_DEPTH
+        )
 
         material = derive_key_material(seed_bytes, path + [b"P-521"])
-        self._p521_seckey = native.p521_seckey(_hmac_sha512(material, b"0") + _hmac_sha512(material, b"1"))
-        self.p521_pubkey = native.p521_pubkey(self._p521_seckey)
+        p521_seckey = native.p521_seckey(_hmac_sha512(material, b"0") + _hmac_sha512(material, b"1"))
+        # The keypair ends with the public key, and signing with it saves computing that
+        # again
+        self._p521_keypair = native.p521_keypair(p521_seckey)
+        self.p521_pubkey = self._p521_keypair[66:]
 
         pqc = P2MRLeaf(SIGNATURE_TYPE__SHRINCS, LEAF_VERSION__PQC, bytes([KEY_TYPE__SHRINCS]) + self.shrincs_pubkey)
         ecc = P2MRLeaf(SIGNATURE_TYPE__P521, LEAF_VERSION__ECC, self.p521_pubkey)
@@ -118,8 +124,8 @@ class P2MRAddress:
     def sign(self, signature_type, msg, rand, progress=None):
         """Signs a 32-byte signature hash. rand is 32 random bytes."""
         if signature_type == SIGNATURE_TYPE__SHRINCS:
-            return native.shrincs_sign(self._shrincs_seckey, msg, rand[:16], progress)
-        return native.p521_sign(self._p521_seckey, msg, rand)
+            return native.shrincs_sign(self._shrincs_seckey, msg, rand[:16], progress, self._shrincs_top_leaves)
+        return native.p521_sign_keypair(self._p521_keypair, msg, rand)
 
 
 class P2MRWallet:
@@ -146,8 +152,9 @@ class P2MRWallet:
 
     def export(self):
         """
-        What the coordinator needs to watch this wallet: the public keys of the first receive
-        address and of the first few change addresses. Uppercase makes a smaller QR code.
+        What the coordinator needs to watch this wallet: the public keys of the first
+        receive address and of the first few change addresses. Uppercase makes a smaller
+        QR code.
         """
         addresses = [self.get(BRANCH__RECEIVE, 0)]
         addresses += [self.get(BRANCH__CHANGE, i) for i in range(EXPORTED_CHANGE_ADDRESSES)]

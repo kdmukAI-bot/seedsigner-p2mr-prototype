@@ -1,8 +1,8 @@
 """
-The whole flow against the SHRINCSnet node's consensus and relay rules, on a private regtest
-chain. Every container runs with no network.
+The whole flow against the SHRINCSnet node's consensus and relay rules, on a private
+regtest chain. Every container runs with no network.
 
-    coordinator (Rust, watch-only)  ->  signer.py on MicroPython  ->  coordinator  ->  node
+    coordinator (Rust, watch-only) -> signer.py on MicroPython -> coordinator -> node
 
 Needs scripts/build_desktop.sh and both Docker images (see the README). Run it with
 PYTHONPATH=build/deps/embit/src from the project's root.
@@ -115,8 +115,8 @@ def mine(txid):
 def spend(address, label, known, signature, choice=None, sats=150000, inputs=1, change=0, message=""):
     """
     known has the files of the transactions that the coordinator gets to see. inputs and
-    change say how many inputs it should choose, and which change address. Returns the file
-    of the new transaction.
+    change say how many inputs it should choose, and which change address. Returns the
+    file of the new transaction.
     """
     print(f"\n=== {label}")
     tx_args = [arg for name in known for arg in ("--tx", name)]

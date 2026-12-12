@@ -67,7 +67,7 @@ index 8b759eb..3c684b1 100644
  except OSError:
      pass  # frozen_app not staged (e.g. CI) -> build without the frozen app tree
 diff --git a/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board b/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board
-index 53dcc2e..7cc75bf 100644
+index 53dcc2e..bb73b69 100644
 --- a/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board
 +++ b/deps/micropython/mods/new_files/ports/esp32/boards/WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_43/sdkconfig.board
 @@ -157,9 +157,13 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
@@ -86,6 +86,22 @@ index 53dcc2e..7cc75bf 100644
  
  # Logging: INFO, compiled-in maximum also INFO (NOT verbose).
  #
+@@ -246,6 +250,15 @@ CONFIG_ETH_USE_SPI_ETHERNET=n
+ # ripemd160 type (mbedtls_ripemd160_*).
+ CONFIG_MBEDTLS_RIPEMD160_C=y
+ 
++# P-521 signing (P2MR prototype): big-number arithmetic in software, and mbedTLS's
++# precomputed tables for multiples of the base point. The RSA/MPI accelerator costs more
++# to set up for each 521-bit multiplication than it saves, so it makes every
++# elliptic-curve operation slower (pq-sig-bench's
++# esp32-p4-ecc-mpi-accelerator-and-tables.md). Nothing else in this firmware does
++# big-number arithmetic.
++CONFIG_MBEDTLS_HARDWARE_MPI=n
++CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y
++
+ # ── cUR fountain XOR: ESP32-P4 128-bit SIMD ────────────────────────────────
+ # Route the BC-UR fountain-code XOR reduction through the ESP32-P4 PIE (xesppie)
+ # 128-bit vector unit (~16x over the byte loop, ~4x over the portable word-wise
 diff --git a/deps/micropython/mods/patches/0001-esp32-integration-mods.patch b/deps/micropython/mods/patches/0001-esp32-integration-mods.patch
 index b60dd47..38e287e 100644
 --- a/deps/micropython/mods/patches/0001-esp32-integration-mods.patch
@@ -100,37 +116,89 @@ index b60dd47..38e287e 100644
  +# NOTE: do NOT set EXCLUDE_COMPONENTS here. It is only honored at project
  +# level before project.cmake is included — the network-strip exclusion lives
 diff --git a/ports/esp32/display_manager/display_manager.cpp b/ports/esp32/display_manager/display_manager.cpp
-index a446d92..75ad4de 100644
+index a446d92..e26c869 100644
 --- a/ports/esp32/display_manager/display_manager.cpp
 +++ b/ports/esp32/display_manager/display_manager.cpp
-@@ -322,6 +322,18 @@ extern "C" void dm_qr_display_set_frame(const void *data, size_t len)
+@@ -5,6 +5,7 @@
+  * is handled by board_init(). This file just provides the init() and
+  * run_screen() C functions that the MicroPython bindings call.
+  */
++#include <atomic>
+ #include <exception>
+ #include <string>
+ 
+@@ -126,6 +127,20 @@ static lv_display_t *lvgl_disp = NULL;
+ static lv_indev_t *lvgl_touch_indev = NULL;
+ static bool initialized = false;
+ 
++/* The percentage dm_loading_spinner_set_progress last posted, or -1 once applied. */
++static std::atomic<int> s_spinner_progress{-1};
++
++/* Runs on the LVGL task, under its lock, once a frame: puts the posted percentage on the
++ * live loading screen. */
++static void spinner_progress_timer_cb(lv_timer_t *timer)
++{
++    (void)timer;
++    int percent = s_spinner_progress.exchange(-1);
++    if (percent >= 0) {
++        loading_spinner_set_progress(percent);
++    }
++}
++
+ extern "C" void init(void)
+ {
+     if (initialized) return;
+@@ -155,6 +170,15 @@ extern "C" void init(void)
+      * task's lv_timer_handler() and owns the screensaver on its own. */
+     overlay_manager_init();
+ 
++    /* Applies what dm_loading_spinner_set_progress posts. Created in the same window as
++     * the dispatcher above, under the lock all the same. Every frame of the bar costs the
++     * signer about 12 ms, so the bar moves about 10 times a second rather than on every
++     * refresh. LVGL runs timers on the 33 ms refresh, so only multiples of it change the
++     * rate: 100 ms gives about 10 frames a second. */
++    lvgl_port_lock(0);
++    lv_timer_create(spinner_progress_timer_cb, 100, NULL);
++    lvgl_port_unlock();
++
+     initialized = true;
+ }
+ 
+@@ -203,6 +227,8 @@ extern "C" const char *run_screen(display_manager_ui_callback_t cb, void *ctx)
+     if (!lvgl_port_lock(0)) {
+         return "display lock unavailable";
+     }
++    /* A percentage posted for the screen this one replaces is not for this one. */
++    s_spinner_progress.store(-1);
+ 
+     const char *err = NULL;
+     try {
+@@ -322,6 +348,15 @@ extern "C" void dm_qr_display_set_frame(const void *data, size_t len)
      lvgl_port_unlock();
  }
  
-+/* Advance the progress bar of a live loading_spinner_screen. Under the lock for the same reason as
-+ * dm_qr_display_set_frame: the render task is drawing the spinner at the same time. */
++/* Advance the progress bar of a live loading_spinner_screen. Only posts the percentage:
++ * spinner_progress_timer_cb puts it on the screen. Taking the lock here instead made the
++ * caller, a signing loop, wait for frames to finish drawing, and the panel's tear-free
++ * mode holds the lock until the next refresh. */
 +extern "C" void dm_loading_spinner_set_progress(int percent)
 +{
-+    if (!lvgl_port_lock(0)) {
-+        ESP_LOGE(TAG, "dm_loading_spinner_set_progress: display lock unavailable");
-+        return;
-+    }
-+    loading_spinner_set_progress(percent);
-+    lvgl_port_unlock();
++    s_spinner_progress.store(percent < 0 ? 0 : percent);
 +}
 +
  /* Set the screensaver idle timeout (ms; 0 disables). Called from Python on the
   * MicroPython task, concurrent with the esp_lvgl_port task — and a 0 here can
   * dismiss an active saver (loads/deletes screens), so take the LVGL-port lock,
 diff --git a/ports/esp32/display_manager/display_manager.h b/ports/esp32/display_manager/display_manager.h
-index 0496091..6b9dea6 100644
+index 0496091..a5cd59e 100644
 --- a/ports/esp32/display_manager/display_manager.h
 +++ b/ports/esp32/display_manager/display_manager.h
-@@ -20,6 +20,9 @@ const char *run_screen(display_manager_ui_callback_t cb, void *ctx);
+@@ -20,6 +20,10 @@ const char *run_screen(display_manager_ui_callback_t cb, void *ctx);
   * lock (the live-push equivalent of run_screen; see the definition). */
  void dm_qr_display_set_frame(const void *data, size_t len);
  
-+/* Advance the progress bar of a live loading_spinner_screen, under the LVGL-port lock. */
++/* Advance the progress bar of a live loading_spinner_screen. Returns without waiting for
++ * the lock: the LVGL task puts the latest percentage on the screen once a frame. */
 +void dm_loading_spinner_set_progress(int percent);
 +
  /* Switch the active i18n locale via the shared loader, wrapped in the LVGL-port
@@ -149,10 +217,10 @@ index 6c20aaf..651c2a6 100755
  MICROPY_CMAKE_ARGS="$MICROPY_CMAKE_ARGS -DSEEDSIGNER_LVGL_SCREENS_DIR=$SCREENS_DIR"
  
 diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
-index 332b389..cff175c 100644
+index 332b389..7f3d9d7 100644
 --- a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
 +++ b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
-@@ -36,9 +36,14 @@
+@@ -36,9 +36,17 @@
  //   text  (string, optional)   localized short status line shown above the
  //          spinner, supplied by the host view layer (e.g. "Loading...");
  //          omitted or empty -> no label.
@@ -161,6 +229,9 @@ index 332b389..cff175c 100644
 +//          The host advances them through loading_spinner_set_progress(). They look like
 +//          the animated-QR scan's (camera_preview_overlay.cpp). The comet would only slow
 +//          the task down: drawing it takes CPU time all along.
++//   animate  (bool, optional, default true)  false leaves the comet out without showing a
++//          progress bar: a still screen for a task too short to need either. Drawing the
++//          comet would slow it down by more than the comet could show.
  
  #include "screen_scaffold.h"  // parse_optional_screen_json_ctx, load_screen_and_cleanup_previous
 -#include "seedsigner.h"       // loading_spinner_screen decl
@@ -168,7 +239,7 @@ index 332b389..cff175c 100644
  #include "gui_constants.h"    // btc_logo_for_active_profile, COMPONENT_PADDING, TOP_NAV_TITLE_FONT, BACKGROUND_COLOR, BITCOIN_ORANGE, BODY_FONT_COLOR
  
  #include "lvgl.h"             // lv_arc / lv_image / lv_label / lv_timer + per-object style setters
-@@ -67,6 +72,32 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
+@@ -67,6 +75,32 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
  
  namespace {
  
@@ -201,7 +272,7 @@ index 332b389..cff175c 100644
  // Spin-driver context — allocated with `new` in the entry point and released with
  // `delete` in loading_spinner_cleanup_cb (the timer is deleted there too: an
  // lv_timer is not auto-freed with its objects).
-@@ -138,6 +169,16 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
+@@ -138,6 +172,16 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
  }  // namespace
  
  
@@ -218,15 +289,18 @@ index 332b389..cff175c 100644
  void loading_spinner_screen(void *ctx_json) {
      // --- Config ---
  
-@@ -159,6 +200,7 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -159,6 +203,10 @@ void loading_spinner_screen(void *ctx_json) {
      lv_obj_remove_flag(screen_root, LV_OBJ_FLAG_SCROLLABLE);
  
      const int32_t screen_height = lv_display_get_vertical_resolution(NULL);
 +    const bool has_progress = cfg.contains("progress") && cfg["progress"].is_number_integer();
++    const bool still        = cfg.contains("animate") && cfg["animate"].is_boolean() &&
++                              !cfg["animate"].get<bool>();
++    const bool has_comet    = !has_progress && !still;
  
      // 2. Centered Bitcoin logo (baked asset, one per profile — orange disc + white ₿).
      const lv_image_dsc_t *logo = btc_logo_for_active_profile();
-@@ -180,10 +222,14 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -180,10 +228,14 @@ void loading_spinner_screen(void *ctx_json) {
      //    Trailing (dim) arc first so the bright head draws on top, then the bright head.
      //    The dim segment sits immediately BEHIND the bright one so the pair reads as a
      //    single comet (bright head [0,45], dim tail [-45,0]); a shared rotation spins them.
@@ -236,7 +310,7 @@ index 332b389..cff175c 100644
 -                                                          0, arc_sweep, arc_bright);
 +    lv_obj_t *dim_arc    = nullptr;
 +    lv_obj_t *bright_arc = nullptr;
-+    if (!has_progress) {
++    if (has_comet) {
 +        dim_arc    = loading_spinner_make_comet_arc(screen_root, orbit_diameter, arc_width,
 +                                                    360 - arc_sweep, 360, arc_dim);
 +        bright_arc = loading_spinner_make_comet_arc(screen_root, orbit_diameter, arc_width,
@@ -245,7 +319,7 @@ index 332b389..cff175c 100644
  
      // 4. Optional status text, centered above the spinner (Python positions it in the
      //    band between the screen top and the top of the orbit).
-@@ -202,6 +248,35 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -202,6 +254,35 @@ void loading_spinner_screen(void *ctx_json) {
          }
      }
  
@@ -281,14 +355,14 @@ index 332b389..cff175c 100644
      // --- Animation setup ---
  
      // Self-driven spin (see loading_spinner_spin_timer_cb): a clamped wall-clock
-@@ -211,9 +286,11 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -211,9 +292,11 @@ void loading_spinner_screen(void *ctx_json) {
      // dim tail); the GIF path advances 70 ms/frame, each unclamped (< 60° step), for a
      // seamless 7-frame loop. The DELETE callback on the root tears the timer + ctx down
      // when the host's next screen replaces this one.
 -    loading_spinner_spin_ctx_t *ctx = new loading_spinner_spin_ctx_t{ bright_arc, dim_arc, nullptr, lv_tick_get(), 0 };
 -    ctx->timer = lv_timer_create(loading_spinner_spin_timer_cb, LOADING_SPINNER_SPIN_TICK_MS, ctx);
 -    lv_obj_add_event_cb(screen_root, loading_spinner_cleanup_cb, LV_EVENT_DELETE, ctx);
-+    if (!has_progress) {
++    if (has_comet) {
 +        loading_spinner_spin_ctx_t *ctx = new loading_spinner_spin_ctx_t{ bright_arc, dim_arc, nullptr, lv_tick_get(), 0 };
 +        ctx->timer = lv_timer_create(loading_spinner_spin_timer_cb, LOADING_SPINNER_SPIN_TICK_MS, ctx);
 +        lv_obj_add_event_cb(screen_root, loading_spinner_cleanup_cb, LV_EVENT_DELETE, ctx);

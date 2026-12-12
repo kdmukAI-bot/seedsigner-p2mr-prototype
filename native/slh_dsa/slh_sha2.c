@@ -10,6 +10,40 @@
 #include "sha2_api.h"
 #include "slh_adrs.h"
 #include "slh_var.h"
+#ifdef P2MR_HARDWARE_SHA256
+#include "sha256_hold.h"
+#endif
+
+#ifdef P2MR_DUAL_CORE
+/* p2mr_sha256_tweak16() in plain C, for the second core, which must not use the SHA
+ * unit */
+static void sha2_256_tweak16_soft(const uint32_t state[8], const uint8_t adrs[22],
+                                  const uint8_t *in, uint32_t in_len, uint8_t *out)
+{
+  uint32_t v[8 + 16];
+  uint8_t *b = (uint8_t *)(v + 8);
+  const uint32_t bits = (64 + 22 + in_len) * 8;
+
+  memcpy(v, state, 32);
+  memcpy(b, adrs, 22);
+  memcpy(b + 22, in, in_len);
+  b[22 + in_len] = 0x80;
+  memset(b + 23 + in_len, 0, 64 - 23 - in_len - 2);
+  b[62] = (uint8_t)(bits >> 8);
+  b[63] = (uint8_t)bits;
+  sha2_256_compress_soft(v);
+  memcpy(out, v, 16);
+}
+#define TWEAK16(var, ac, in, len, out)                                           \
+  ((var)->soft_sha ? sha2_256_tweak16_soft((var)->sha2_256_pk_seed.s, ac, in, len, out) \
+                   : p2mr_sha256_tweak16((var)->sha2_256_pk_seed.s, ac, in, len, out))
+#define SOFT_SHA(var) ((var)->soft_sha)
+#elif defined(P2MR_HARDWARE_SHA256)
+#define TWEAK16(var, ac, in, len, out) \
+  p2mr_sha256_tweak16((var)->sha2_256_pk_seed.s, ac, in, len, out)
+#define SOFT_SHA(var) 0
+#endif
+
 
 /* Cat 1: Hmsg(R, PK.seed, PK.root, M) = */
 /* MGF1-SHA-256(R || PK.seed || SHA-256(R ||PK.seed || PK.root || */
@@ -161,6 +195,16 @@ static void sha2_256_prf(slh_var_t *var, uint8_t *h)
   sha2_256_t sha2;
   size_t n = var->prm->n;
 
+#ifdef P2MR_HARDWARE_SHA256
+  if (n == 16)
+  {
+    uint8_t ac[22];
+    adrsc_22(var, ac);
+    TWEAK16(var, ac, var->sk_seed, 16, h);
+    return;
+  }
+#endif
+
   sha2_256_copy(&sha2, &var->sha2_256_pk_seed);
   sha2_256_adrsc(&sha2, var);
   sha2_256_update(&sha2, var->sk_seed, n);
@@ -272,6 +316,23 @@ static void sha2_256_tl(slh_var_t *var, uint8_t *h, const uint8_t *m,
   sha2_256_t sha2;
   size_t n = var->prm->n;
 
+#ifdef P2MR_HARDWARE_SHA256
+  if (n == 16 && (m_sz == 16 || m_sz == 32))
+  {
+    uint8_t ac[22];
+    adrsc_22(var, ac);
+    TWEAK16(var, ac, m, m_sz, h);
+    return;
+  }
+  if (n == 16 && m_sz > 32 && !SOFT_SHA(var))
+  {
+    uint8_t ac[22];
+    adrsc_22(var, ac);
+    p2mr_sha256_tl_long(var->sha2_256_pk_seed.s, ac, m, m_sz, h);
+    return;
+  }
+#endif
+
   sha2_256_copy(&sha2, &var->sha2_256_pk_seed);
   sha2_256_adrsc(&sha2, var);
   sha2_256_update(&sha2, m, m_sz);
@@ -294,6 +355,18 @@ static void sha2_256_h(slh_var_t *var, uint8_t *h, const uint8_t *m1,
 {
   sha2_256_t sha2;
   size_t n = var->prm->n;
+
+#ifdef P2MR_HARDWARE_SHA256
+  if (n == 16)
+  {
+    uint8_t ac[22], m[32];
+    adrsc_22(var, ac);
+    memcpy(m, m1, 16); /* h may be m1 or m2 */
+    memcpy(m + 16, m2, 16);
+    TWEAK16(var, ac, m, 32, h);
+    return;
+  }
+#endif
 
   sha2_256_copy(&sha2, &var->sha2_256_pk_seed);
   sha2_256_adrsc(&sha2, var);
@@ -376,6 +449,10 @@ static void sha2_mk_var(slh_var_t *var, const uint8_t *pk, const uint8_t *sk,
   var->top_leaves = NULL;
   var->capture_leaves = NULL;
   var->at_top_layer = 0;
+#ifdef P2MR_DUAL_CORE
+  var->soft_sha = 0;
+  var->prog_extra = NULL;
+#endif
 }
 
 /* === Chaining function used in WOTS+ */
@@ -431,8 +508,32 @@ static void sha2_256_chain(slh_var_t *var, uint8_t *tmp, const uint8_t *x,
 
 /* Combination WOTS PRF + Chain */
 
+#ifdef P2MR_HARDWARE_SHA256
+/* The addresses that p2mr_sha256_wots_chains() takes, for the current chain address.
+ * Leaves the address as sha2_256_wots_chain() does. */
+static void sha2_256_wots_adrs(slh_var_t *var, uint8_t prf[22], uint8_t hash[22])
+{
+  adrs_set_type(var, ADRS_WOTS_PRF);
+  adrs_set_tree_index(var, 0);
+  adrsc_22(var, prf);
+  adrs_set_type(var, ADRS_WOTS_HASH);
+  adrs_set_tree_index(var, 0);
+  adrsc_22(var, hash);
+}
+#endif
+
 static void sha2_256_wots_chain(slh_var_t *var, uint8_t *tmp, uint32_t s)
 {
+#ifdef P2MR_HARDWARE_SHA256
+  if (var->prm->n == 16)
+  {
+    uint8_t prf[22], hash[22];
+    sha2_256_wots_adrs(var, prf, hash);
+    p2mr_sha256_wots_chains(var->sha2_256_pk_seed.s, prf, hash, var->sk_seed, 1, s,
+                            tmp);
+    return;
+  }
+#endif
   /* PRF secret key */
   adrs_set_type(var, ADRS_WOTS_PRF);
   adrs_set_tree_index(var, 0);
@@ -443,6 +544,23 @@ static void sha2_256_wots_chain(slh_var_t *var, uint8_t *tmp, uint32_t s)
   adrs_set_tree_index(var, 0);
   sha2_256_chain(var, tmp, tmp, 0, s);
 }
+
+#ifdef P2MR_HARDWARE_SHA256
+/* All `len` chains of a WOTS+ public key, two at a time on the SHA unit. Returns 0 when
+ * the parameters are not ones it handles. */
+int slh_sha2_256_wots_pkgen(slh_var_t *var, uint8_t *tmp, uint32_t len, uint32_t w1)
+{
+  uint8_t prf[22], hash[22];
+  if (var->prm->n != 16 || var->prm->wots_chain != sha2_256_wots_chain)
+  {
+    return 0;
+  }
+  adrs_set_chain_address(var, 0);
+  sha2_256_wots_adrs(var, prf, hash);
+  p2mr_sha256_wots_chains(var->sha2_256_pk_seed.s, prf, hash, var->sk_seed, len, w1, tmp);
+  return 1;
+}
+#endif
 
 /* Combination FORS PRF + F (if s == 1) */
 
@@ -460,6 +578,29 @@ static void sha2_256_fors_hash(slh_var_t *var, uint8_t *tmp, uint32_t s)
     sha2_256_f(var, tmp, tmp);
   }
 }
+
+#ifdef P2MR_HARDWARE_SHA256
+/* sha2_256_fors_hash(var, ., 1) for the leaves of tree indices i and i + 1, two at a time
+ * on the SHA unit. Leaves the address as sha2_256_fors_hash() leaves it for leaf i.
+ * Returns 0 when the parameters are not ones it handles, or on a var without the unit. */
+int slh_sha2_256_fors_leaves(slh_var_t *var, uint8_t *leaf_a, uint8_t *leaf_b, uint32_t i)
+{
+  uint8_t prf[22], tree[22];
+  if (var->prm->n != 16 || var->prm->fors_hash != sha2_256_fors_hash || SOFT_SHA(var))
+  {
+    return 0;
+  }
+  adrs_set_tree_index(var, i);
+  adrs_set_type(var, ADRS_FORS_PRF);
+  adrs_set_tree_height(var, 0);
+  adrsc_22(var, prf);
+  adrs_set_type(var, ADRS_FORS_TREE);
+  adrsc_22(var, tree);
+  p2mr_sha256_fors_leaves(var->sha2_256_pk_seed.s, prf, tree, var->sk_seed, i, leaf_a,
+                          leaf_b);
+  return 1;
+}
+#endif
 
 /* 10.2.   SLH-DSA Using SHA2 for Security Category 1 */
 

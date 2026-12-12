@@ -21,3 +21,4 @@ CFLAGS_USERMOD += -I$(P2MR_NATIVE) -I$(P2MR_NATIVE)/desktop -I$(P2MR_NATIVE)/des
 	-I$(P2MR_SECP)/config -I$(P2MR_SECP)/generated -I$(P2MR_SECP)/secp256k1-zkp \
 	-I$(P2MR_SECP)/secp256k1-zkp/src -I$(P2MR_SECP)/secp256k1-zkp/include -DHAVE_CONFIG_H=1 \
 	-Wno-unused-function -Wno-unused-parameter -Wno-error
+LDFLAGS_USERMOD += $(P2MR_LDFLAGS)

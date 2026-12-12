@@ -1,22 +1,23 @@
 diff --git a/src/seedsigner/gui/lvgl_screen_runner.py b/src/seedsigner/gui/lvgl_screen_runner.py
-index e4d2c43a..32ca2183 100644
+index e4d2c43a..8cb10e9d 100644
 --- a/src/seedsigner/gui/lvgl_screen_runner.py
 +++ b/src/seedsigner/gui/lvgl_screen_runner.py
-@@ -613,9 +613,12 @@ def run_lvgl_screen(screen, *, attrs=None):
+@@ -613,9 +613,13 @@ def run_lvgl_screen(screen, *, attrs=None):
          _sleep_ms(20)
  
  
 -def run_loading_screen(text=None):
-+def run_loading_screen(text=None, progress=None):
++def run_loading_screen(text=None, progress=None, animate=True):
      """Show the native self-animating loading spinner (fire-and-forget).
  
 +    ``progress`` (0 to 100) shows a progress bar with a percentage instead of the spinner.
-+    set_loading_screen_progress() advances it.
++    set_loading_screen_progress() advances it. ``animate=False`` shows neither: a still
++    screen for a task too short for either to be worth its drawing time.
 +
      Unlike ``run_lvgl_screen``, the loading screen produces no terminal event and is NOT
      polled: it is a pure builder that returns immediately. The native pump task animates
      the spinner on its own while the calling thread blocks in a long task; dismiss it
-@@ -632,9 +635,19 @@ def run_loading_screen(text=None):
+@@ -632,9 +636,21 @@ def run_loading_screen(text=None):
          return  # native module absent (dev/CI)
      if not hasattr(_lv, "loading_spinner_screen"):
          return  # deployed firmware/.so predates the binding
@@ -26,6 +27,8 @@ index e4d2c43a..32ca2183 100644
 +        cfg["text"] = text
 +    if progress is not None:
 +        cfg["progress"] = progress
++    if not animate:
++        cfg["animate"] = False
      _lv.clear_result_queue()
 -    _lv.loading_spinner_screen(cfg)
 +    _lv.loading_spinner_screen(cfg or None)
@@ -102,10 +105,10 @@ index b791f1e2..bba0f26b 100644
                        abbreviated_name="priv_warn",
 diff --git a/src/seedsigner/views/p2mr_views.py b/src/seedsigner/views/p2mr_views.py
 new file mode 100644
-index 00000000..22bbb6db
+index 00000000..b062b907
 --- /dev/null
 +++ b/src/seedsigner/views/p2mr_views.py
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,557 @@
 +"""
 +PROTOTYPE: Pay-to-Merkle-Root (P2MR) transactions, signed with stateless SHRINCS or P-521.
 +
@@ -603,11 +606,12 @@ index 00000000..22bbb6db
 +                shown = permille // 10
 +                set_loading_screen_progress(shown)
 +
-+        # P-521 is quick, and its signer does not report progress
++        # P-521 takes about 50 ms on the ESP32-P4, too short for a spinner to show, and
++        # drawing one would make signing about 50% slower: a still screen instead
 +        has_progress = self.signature_type == SIGNATURE_TYPE__SHRINCS
 +        # TRANSLATOR_NOTE: Inserts the name of a signature scheme (e.g. "Signing with SHRINCS...")
 +        text = _("Signing with {}...").format(signature_type_name(self.signature_type))
-+        run_loading_screen(text, progress=0 if has_progress else None)
++        run_loading_screen(text, progress=0 if has_progress else None, animate=has_progress)
 +        self.controller.psbt = self.controller.psbt_parser.sign(self.signature_type, show_progress)
 +        return Destination(PSBTSignedQRDisplayView, clear_history=True)
 +
@@ -757,10 +761,10 @@ index bfd6088d..91db416d 100644
          # harness globally patches View.run_screen, so a real OpeningSplashView would
 diff --git a/tests/test_flows_p2mr.py b/tests/test_flows_p2mr.py
 new file mode 100644
-index 00000000..6e6148b9
+index 00000000..cb553ce9
 --- /dev/null
 +++ b/tests/test_flows_p2mr.py
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,397 @@
 +"""PROTOTYPE: P2MR flows. Needs the prototype's `p2mr` package and its desktop library."""
 +import pytest
 +
@@ -905,11 +909,12 @@ index 00000000..6e6148b9
 +
 +
 +    def test_signing_progress(self):
-+        """A progress bar for SHRINCS, one percent at a time. P-521 is too quick for one."""
++        """A progress bar for SHRINCS, one percent at a time. P-521 is too quick for one, or
++        for a spinner: it gets a still screen."""
 +        from seedsigner.gui import lvgl_screen_runner
-+        for button, text, start, updates in (
-+            (p2mr_views.P2MRFinalizeView.SIGN_SHRINCS, "Signing with SHRINCS...", 0, list(range(1, 101))),
-+            (p2mr_views.P2MRFinalizeView.SIGN_P521, "Signing with P-521...", None, []),
++        for button, text, start, animate, updates in (
++            (p2mr_views.P2MRFinalizeView.SIGN_SHRINCS, "Signing with SHRINCS...", 0, True, list(range(1, 101))),
++            (p2mr_views.P2MRFinalizeView.SIGN_P521, "Signing with P-521...", None, False, []),
 +        ):
 +            self.setup_method()
 +            self.load_seed()
@@ -927,7 +932,7 @@ index 00000000..6e6148b9
 +                    FlowStep(psbt_views.PSBTSignedQRDisplayView),
 +                ]
 +            )
-+            lvgl_screen_runner.run_loading_screen.assert_called_with(text, progress=start)
++            lvgl_screen_runner.run_loading_screen.assert_called_with(text, progress=start, animate=animate)
 +            assert [c.args[0] for c in lvgl_screen_runner.set_loading_screen_progress.call_args_list] == updates
 +
 +

@@ -62,6 +62,13 @@ struct slh_var_s
   const uint8_t *top_leaves;    /* read cache used when signing (or NULL) */
   uint8_t       *capture_leaves; /* write target filled during keygen (or NULL) */
   int            at_top_layer;   /* nonzero while signing the layer d-1 tree */
+
+#ifdef P2MR_DUAL_CORE
+  /* Two-core signing (slh_dsa.c): the copy of the context that hashes in plain C on the
+   * second core, and the FORS hashes that core has done, for the progress bar */
+  int                     soft_sha;
+  const volatile uint32_t *prog_extra;
+#endif
 };
 
 /* === Lower-level functions */

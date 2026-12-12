@@ -22,7 +22,14 @@ if [ ! -d "$FW" ]; then
     (cd "$FW" && git checkout --quiet -- . && git apply "$ROOT/firmware/builder.patch")
 fi
 
-rsync -a --delete --exclude desktop --exclude mpy/unix native/ "$FW/deps/esp-p2mr-signer/"
+rsync -a --delete --exclude desktop --exclude mpy/unix --exclude /p2mr_cores.cmake \
+    native/ "$FW/deps/esp-p2mr-signer/"
+# P2MR_CORES=1 builds the signer for one core (native/CMakeLists.txt). The file changes
+# only when the setting does, so that CMake configures again only then.
+CORES="set(P2MR_CORES ${P2MR_CORES:-2})"
+if [ "$(cat "$FW/deps/esp-p2mr-signer/p2mr_cores.cmake" 2>/dev/null)" != "$CORES" ]; then
+    echo "$CORES" > "$FW/deps/esp-p2mr-signer/p2mr_cores.cmake"
+fi
 mkdir -p "$FW/frozen_app"
 rsync -a --delete --exclude __pycache__ --exclude _native_ctypes.py p2mr "$FW/frozen_app/"
 

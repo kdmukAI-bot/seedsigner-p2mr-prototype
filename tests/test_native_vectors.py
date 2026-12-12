@@ -37,7 +37,7 @@ def derived_seed(tag):
 
 def keygen(tag, balanced, depth):
     seed = derived_seed(tag)
-    seckey, pubkey = native.shrincs_keygen(seed, depth)
+    seckey, pubkey, _ = native.shrincs_keygen(seed, depth)
     if balanced:
         # The native signer has no balanced trees: take everything else from it
         structure = bytes([1, depth])
@@ -103,7 +103,7 @@ class TestShrincs(unittest.TestCase):
         self.assertEqual(stateless, 7)
 
     def test_depth_zero(self):
-        seckey, pubkey = native.shrincs_keygen(bytes(range(48)), 0)
+        seckey, pubkey, _ = native.shrincs_keygen(bytes(range(48)), 0)
         self.assertEqual(seckey[64:66], bytes(2))
         self.assertEqual(
             seckey[66:], stateful_reference.node(seckey[:16], seckey[32:48], 255, 0, bytes(2))
@@ -116,6 +116,27 @@ class TestShrincs(unittest.TestCase):
         randomized = native.shrincs_sign(seckey, b"m" * 32, opt_rand=b"r" * 16)
         self.assertNotEqual(sig, randomized)
         self.assertTrue(native.shrincs_verify(pubkey, b"m" * 32, randomized))
+
+    def test_top_leaves(self):
+        """The leaves from key generation save time, and change nothing else."""
+        for i in range(4):
+            seed = derived_seed(b"top leaves %d" % i)
+            msg = hashlib.sha256(seed).digest()
+            seckey, pubkey, top_leaves = native.shrincs_keygen(seed, 0)
+            steps = []
+            sig = native.shrincs_sign(seckey, msg, msg[:16], steps.append, top_leaves)
+            self.assertEqual(sig, native.shrincs_sign(seckey, msg, msg[:16]))
+            self.assertEqual(steps, list(range(10, 1001, 10)))
+
+        # Wrong leaves must never give a signature: one wrong bit, and another key's
+        # leaves
+        wrong_bit = bytes([top_leaves[0] ^ 1]) + top_leaves[1:]
+        other_key = native.shrincs_keygen(derived_seed(b"other"), 0)[2]
+        for wrong in (wrong_bit, other_key):
+            with self.assertRaises(ValueError):
+                native.shrincs_sign(seckey, msg, msg[:16], None, wrong)
+        with self.assertRaises(ValueError):
+            native.shrincs_sign(seckey, msg, msg[:16], None, top_leaves[:-16])
 
 
 class TestP521(unittest.TestCase):
@@ -158,6 +179,35 @@ class TestP521(unittest.TestCase):
         for seckey in (bytes(66), b"\xff" * 66):
             with self.assertRaises(ValueError):
                 native.p521_sign(seckey, b"m", bytes(32))
+            with self.assertRaises(ValueError):
+                native.p521_keypair(seckey)
+
+    def test_keypair(self):
+        """
+        A keypair signs as its secret key does, and one whose halves differ signs nothing.
+        """
+        order = int(
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+            "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409", 16
+        )
+        keypairs, negated = [], set()
+        for i in range(8):
+            seckey = native.p521_seckey(hashlib.sha512(b"keypair %d" % i).digest() * 2)
+            keypair = native.p521_keypair(seckey)
+            self.assertEqual(keypair[66:], native.p521_pubkey(seckey))
+            # The secret key itself, or the order minus it
+            self.assertIn(int.from_bytes(keypair[:66], "big"), (int.from_bytes(seckey, "big"), order - int.from_bytes(seckey, "big")))
+            msg, aux = hashlib.sha256(b"msg %d" % i).digest(), hashlib.sha256(b"aux %d" % i).digest()
+            sig = native.p521_sign_keypair(keypair, msg, aux)
+            self.assertEqual(sig, native.p521_sign(seckey, msg, aux))
+            self.assertTrue(native.p521_verify(keypair[66:], msg, sig))
+            keypairs.append(keypair)
+            negated.add(keypair[:66] != seckey)
+        # Among these eight keys, some have a point with an odd Y and some an even one
+        self.assertEqual(negated, set([True, False]))
+        for wrong in (keypairs[0][:66] + keypairs[1][66:], bytes(66) + keypairs[0][66:]):
+            with self.assertRaises(ValueError):
+                native.p521_sign_keypair(wrong, b"m", bytes(32))
 
 
 if __name__ == "__main__":

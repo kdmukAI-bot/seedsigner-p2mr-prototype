@@ -27,10 +27,14 @@ extern "C" {
 #define P2MR_SHRINCS_SECKEY_SIZE 82
 #define P2MR_SHRINCS_PUBKEY_SIZE 48
 #define P2MR_SHRINCS_SIG_SIZE 5777
+/* The 512 leaves of the top one of the five stateless trees, 16 bytes each */
+#define P2MR_SHRINCS_TOP_LEAVES_SIZE 8192
 
 #define P2MR_P521_SECKEY_SIZE 66
 #define P2MR_P521_PUBKEY_SIZE 66
 #define P2MR_P521_SIG_SIZE 132
+/* The secret key that signing uses, then the public key */
+#define P2MR_P521_KEYPAIR_SIZE 132
 
 /* Every function returns 0 on success, or one of these. */
 #define P2MR_ERR_ARGUMENT (-1)
@@ -48,19 +52,25 @@ typedef void (*p2mr_progress_cb)(uint16_t permille, void *userdata);
  *
  * The prototype uses depth 0, which has no stateful signatures at all. Other depths are
  * here so that the tests can reproduce the draft's published key generation vectors.
+ *
+ * `top_leaves` is NULL, or gets P2MR_SHRINCS_TOP_LEAVES_SIZE bytes that make signing with
+ * this key faster. Every signature needs these same leaves. They are not secret.
  */
 int p2mr_shrincs_keygen(const uint8_t seed[P2MR_SHRINCS_SEED_SIZE], uint8_t depth,
                         uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE],
-                        uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE]);
+                        uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE], uint8_t *top_leaves);
 
 /*
  * The draft's shrincs_sign() with no state counter and an empty context. `opt_rand` is 16
- * random bytes, or NULL for a deterministic signature. The signature is verified before
- * this returns, and wiped if that fails.
+ * random bytes, or NULL for a deterministic signature. `top_leaves` is what key
+ * generation gave for this key, or NULL to compute those leaves again. The signature is
+ * the same either way. It is verified before this returns, and wiped if that fails, as it
+ * does with the wrong leaves.
  */
 int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint8_t *msg,
-                      size_t msg_len, const uint8_t *opt_rand, p2mr_progress_cb progress,
-                      void *userdata, uint8_t sig[P2MR_SHRINCS_SIG_SIZE]);
+                      size_t msg_len, const uint8_t *opt_rand, const uint8_t *top_leaves,
+                      p2mr_progress_cb progress, void *userdata,
+                      uint8_t sig[P2MR_SHRINCS_SIG_SIZE]);
 
 /* Verifies stateless signatures only. A stateful signature is always invalid here. */
 int p2mr_shrincs_verify(const uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE],
@@ -84,6 +94,22 @@ int p2mr_p521_pubkey(const uint8_t seckey[P2MR_P521_SECKEY_SIZE],
  */
 int p2mr_p521_sign(const uint8_t seckey[P2MR_P521_SECKEY_SIZE], const uint8_t *msg,
                    size_t msg_len, const uint8_t aux[32], uint8_t sig[P2MR_P521_SIG_SIZE]);
+
+/*
+ * What signing needs from a secret key: the secret key whose point has an even Y (the
+ * key itself, or the order minus the key), then the x-only public key. It holds the
+ * secret key, so it is as secret. Signing with it saves the multiplication that gives the
+ * public key: p2mr_p521_sign_keypair() makes the same signature as p2mr_p521_sign(), in
+ * less time.
+ */
+int p2mr_p521_keypair(const uint8_t seckey[P2MR_P521_SECKEY_SIZE],
+                      uint8_t keypair[P2MR_P521_KEYPAIR_SIZE]);
+
+/* p2mr_p521_sign() with a keypair. A keypair whose halves don't match fails verification,
+ * so it signs nothing. */
+int p2mr_p521_sign_keypair(const uint8_t keypair[P2MR_P521_KEYPAIR_SIZE], const uint8_t *msg,
+                           size_t msg_len, const uint8_t aux[32],
+                           uint8_t sig[P2MR_P521_SIG_SIZE]);
 
 int p2mr_p521_verify(const uint8_t pubkey[P2MR_P521_PUBKEY_SIZE], const uint8_t *msg,
                      size_t msg_len, const uint8_t sig[P2MR_P521_SIG_SIZE]);

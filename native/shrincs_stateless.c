@@ -62,7 +62,8 @@ static void tweaked_hash(const sha2_256_t *pk_state, uint8_t height, uint8_t ind
                          const uint8_t *in, size_t in_len, uint8_t out[N]) {
     uint8_t adrs[22] = {0};
     adrs[0] = height;
-    adrs[8] = index; /* the low byte of a 64-bit index: unbalanced trees use only 0 and 1 */
+    /* The low byte of a 64-bit index: unbalanced trees use only 0 and 1 */
+    adrs[8] = index;
     adrs[9] = type;
     adrs[11] = depth; /* adrs[10] is the shape, 0 for an unbalanced tree */
     adrs[16] = (uint8_t)(chain >> 8);
@@ -118,14 +119,14 @@ static void unbalanced_root(const uint8_t sk_seed[N], const uint8_t pk_seed[N],
 
 int p2mr_shrincs_keygen(const uint8_t seed[P2MR_SHRINCS_SEED_SIZE], uint8_t depth,
                         uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE],
-                        uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE]) {
+                        uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE], uint8_t *top_leaves) {
     slh_param_t prm;
     uint8_t slh_pk[2 * N];
     get_params(&prm);
 
     /* Fills the first 64 bytes: sk_seed, sk_prf, pk_seed, sl_root */
     p2mr_sha256_hold();
-    const int code = slh_keygen_internal(seckey, slh_pk, seed, seed + N, seed + 2 * N, &prm, NULL);
+    const int code = slh_keygen_internal(seckey, slh_pk, seed, seed + N, seed + 2 * N, &prm, top_leaves);
     if (code == 0) {
         unbalanced_root(seed, seed + 2 * N, depth, seckey + SK_SF_ROOT);
     }
@@ -146,7 +147,10 @@ typedef struct {
     void *userdata;
 } caller_progress_t;
 
-/* The caller may do anything in its callback, hashing included, so let go of the SHA unit */
+/*
+ * The caller may do anything in its callback, hashing included, so let go of the SHA
+ * unit.
+ */
 static void on_progress(uint16_t permille, void *userdata) {
     const caller_progress_t *caller = userdata;
     p2mr_sha256_release();
@@ -155,8 +159,9 @@ static void on_progress(uint16_t permille, void *userdata) {
 }
 
 int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint8_t *msg,
-                      size_t msg_len, const uint8_t *opt_rand, p2mr_progress_cb progress,
-                      void *userdata, uint8_t sig[P2MR_SHRINCS_SIG_SIZE]) {
+                      size_t msg_len, const uint8_t *opt_rand, const uint8_t *top_leaves,
+                      p2mr_progress_cb progress, void *userdata,
+                      uint8_t sig[P2MR_SHRINCS_SIG_SIZE]) {
     /* The stateless signature covers sf_root, which binds it to the whole public key */
     uint8_t *bound = malloc(N + msg_len);
     if (bound == NULL) {
@@ -171,7 +176,7 @@ int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint
     caller_progress_t caller = {progress, userdata};
     p2mr_sha256_hold();
     size_t written = slh_sign(sig + 1, bound, N + msg_len, NULL, 0, seckey, opt_rand, &prm,
-                              progress ? on_progress : NULL, &caller, NULL);
+                              progress ? on_progress : NULL, &caller, top_leaves);
     p2mr_sha256_release();
     free(bound);
 
