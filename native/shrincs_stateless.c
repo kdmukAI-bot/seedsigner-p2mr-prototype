@@ -159,9 +159,13 @@ static void on_progress(uint16_t permille, void *userdata) {
 }
 
 int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint8_t *msg,
-                      size_t msg_len, const uint8_t *opt_rand, const uint8_t *top_leaves,
+                      size_t msg_len, const uint8_t *ctx, size_t ctx_len,
+                      const uint8_t *opt_rand, const uint8_t *top_leaves,
                       p2mr_progress_cb progress, void *userdata,
                       uint8_t sig[P2MR_SHRINCS_SIG_SIZE]) {
+    if (ctx_len > 255 || (ctx == NULL && ctx_len != 0)) {
+        return P2MR_ERR_ARGUMENT;
+    }
     /* The stateless signature covers sf_root, which binds it to the whole public key */
     uint8_t *bound = malloc(N + msg_len);
     if (bound == NULL) {
@@ -175,7 +179,7 @@ int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint
     sig[0] = STATELESS_INDICATOR;
     caller_progress_t caller = {progress, userdata};
     p2mr_sha256_hold();
-    size_t written = slh_sign(sig + 1, bound, N + msg_len, NULL, 0, seckey, opt_rand, &prm,
+    size_t written = slh_sign(sig + 1, bound, N + msg_len, ctx, ctx_len, seckey, opt_rand, &prm,
                               progress ? on_progress : NULL, &caller, top_leaves);
     p2mr_sha256_release();
     free(bound);
@@ -186,7 +190,7 @@ int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint
     memcpy(pubkey, seckey + SK_PK_SEED, 2 * N);
     memcpy(pubkey + 2 * N, seckey + SK_SF_ROOT, N);
     if (written != P2MR_SHRINCS_SIG_SIZE - 1 ||
-        p2mr_shrincs_verify(pubkey, msg, msg_len, NULL, 0, sig, P2MR_SHRINCS_SIG_SIZE) != 0) {
+        p2mr_shrincs_verify(pubkey, msg, msg_len, ctx, ctx_len, sig, P2MR_SHRINCS_SIG_SIZE) != 0) {
         mbedtls_platform_zeroize(sig, P2MR_SHRINCS_SIG_SIZE);
         return P2MR_ERR_INVALID_SIGNATURE;
     }

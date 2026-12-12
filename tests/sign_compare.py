@@ -3,7 +3,8 @@ SHRINCS keys and signatures for many pseudo-random seeds, messages, and randomne
 board and on the desktop (scripts/sign_compare.sh). Every line that starts with "=" has to
 be the same on both: the desktop hashes in plain C, and the board on its SHA unit. Every
 fourth signature is made without the saved leaves, so that the board computes the top tree
-too.
+too. The keys have the wallet's tree depth, and every other signature is under HashCover's
+context, as in its leaves.
 
 Then P-521 for as many pseudo-random keys: the keypair, the signature from the secret key
 and from the keypair, verification of that signature and of one with a bit flipped, and
@@ -15,6 +16,7 @@ import sys
 from embit import hashes
 
 from p2mr import native
+from p2mr.wallet import LEAF_VERSION__PQC, LEAF_VERSION__TAPSCRIPT, SHRINCS_CONTEXT, SHRINCS_TREE_DEPTH
 
 CASES = int(sys.argv[1]) if len(sys.argv) > 1 else 24
 
@@ -26,12 +28,13 @@ def det(label, i):
 for i in range(CASES):
     gc.collect()
     seed = det(b"seed", i) + det(b"seed2", i)[:16]
-    seckey, pubkey, leaves = native.shrincs_keygen(seed, 0)
+    seckey, pubkey, leaves = native.shrincs_keygen(seed, SHRINCS_TREE_DEPTH)
     print("=", i, "key", hashes.sha256(pubkey + leaves).hex())
     msg = det(b"msg", i)
     rand = det(b"rand", i)[:16]
-    sig = native.shrincs_sign(seckey, msg, rand, None, None if i % 4 == 3 else leaves)
-    print("=", i, "sig", hashes.sha256(sig).hex(), bool(native.shrincs_verify(pubkey, msg, sig)))
+    ctx = SHRINCS_CONTEXT[LEAF_VERSION__TAPSCRIPT if i % 2 else LEAF_VERSION__PQC]
+    sig = native.shrincs_sign(seckey, msg, rand, None, None if i % 4 == 3 else leaves, ctx)
+    print("=", i, "sig", hashes.sha256(sig).hex(), bool(native.shrincs_verify(pubkey, msg, sig, ctx)))
 
 for i in range(CASES):
     gc.collect()

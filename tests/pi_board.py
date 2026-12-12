@@ -5,7 +5,10 @@ The unsigned psbt goes in as UR text through the app's own QR decoder, the app d
 real screens on the Pi's display, and the frames of its signed QR code come back. The app
 that the board runs at startup is stopped meanwhile and started again at the end.
 
-    .venv/bin/python tests/pi_board.py HOST UNSIGNED SIGNED [shrincs | p521] [T | R]
+    .venv/bin/python tests/pi_board.py HOST UNSIGNED SIGNED [TYPE] [T | R]
+
+TYPE is the signature type to choose when the psbt offers several: one of
+p2mr.wallet.SIGNATURE_TYPES, such as shrincs, p521_secp256k1, or hashcover_shrincs.
 
 tests/regtest.py takes pi:HOST in place of a serial port. P2MR_GPU and P2MR_GPU_TEST_FAIL
 pass through to the board (native/pi/xs_gpu.c), and the log has the GPU's timings.
@@ -58,6 +61,7 @@ frames = []
 class Scripted:
     """The native screen module, with the button presses coming from a script."""
     screen = None
+    title = ""
     shown_at = 0
     count = 0
     status_screens = 0
@@ -76,12 +80,15 @@ class Scripted:
                     text = args[0]["top_nav"].get("title")
             # ascii(), as the ESP32-P4's log escapes letters outside of ASCII
             print("#SCREEN", now - started, name, ascii(text), flush=True)
-            Scripted.screen, Scripted.shown_at = name, now
+            Scripted.screen, Scripted.title, Scripted.shown_at = name, text, now
             if name == "qr_display_screen":
                 # An animated code holds its first frame until the brightness tip goes
                 # away
                 first = args[0]["qr_data"]
                 Scripted.first_frame = first if isinstance(first, str) else bytes(first).decode()
+                # It never passes through qr_display_set_frame, and an animated code's first
+                # part is needed to decode it for certain
+                frames.append(Scripted.first_frame.encode())
             return func(*args)
         return show
 
@@ -107,8 +114,6 @@ class Scripted:
                 raise Stop("the QR code did not finish")
             if (total > 1 and len(frames) < total + 2) or waited < 6000:
                 return None
-            if not frames:
-                frames.append(self.first_frame.encode())
             raise Stop("finished")
         if waited < 700:
             return None
@@ -117,14 +122,15 @@ class Scripted:
             if not PRESSES:
                 raise Stop("finished")
             return ("button_selected", PRESSES.pop(0), "")
+        if self.screen == "button_list_screen" and self.title == "Sign With":
+            # The signature choice, when the psbt offers more than one
+            return ("button_selected", controller.psbt_parser.signature_types.index(CHOICE), "")
         if self.screen == "large_icon_status_screen":
-            # The signature choice, then (only if the fee is too low) "Sign anyway"
+            # The approval, then (only if the fee is too low) "Sign anyway"
             Scripted.status_screens += 1
             if self.status_screens > 2:
                 raise Stop("unexpected screen")
-            types = controller.psbt_parser.signature_types
-            index = 1 if self.status_screens == 2 else types.index(CHOICE) if len(types) > 1 else 0
-            return ("button_selected", index, "")
+            return ("button_selected", 1 if self.status_screens == 2 else 0, "")
         if self.count > 20:
             raise Stop("too many screens")
         return ("button_selected", 0, "")

@@ -15,7 +15,9 @@ _BYTES = ctypes.c_char_p
 _SIZE = ctypes.c_size_t
 
 _lib.p2mr_shrincs_keygen.argtypes = [_BYTES, ctypes.c_uint8, _BYTES, _BYTES, _BYTES]
-_lib.p2mr_shrincs_sign.argtypes = [_BYTES, _BYTES, _SIZE, _BYTES, _BYTES, _PROGRESS, ctypes.c_void_p, _BYTES]
+_lib.p2mr_shrincs_sign.argtypes = [
+    _BYTES, _BYTES, _SIZE, _BYTES, _SIZE, _BYTES, _BYTES, _PROGRESS, ctypes.c_void_p, _BYTES
+]
 _lib.p2mr_shrincs_verify.argtypes = [_BYTES, _BYTES, _SIZE, _BYTES, _SIZE, _BYTES, _SIZE]
 _lib.p2mr_p521_seckey.argtypes = [_BYTES, _BYTES]
 _lib.p2mr_p521_pubkey.argtypes = [_BYTES, _BYTES]
@@ -44,7 +46,7 @@ def shrincs_keygen(seed, depth):
     return seckey.raw, pubkey.raw, top_leaves.raw
 
 
-def shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None):
+def shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None, ctx=b""):
     _check_size("seckey", seckey, 82)
     if opt_rand is not None:
         _check_size("opt_rand", opt_rand, 16)
@@ -52,7 +54,9 @@ def shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None):
         _check_size("top_leaves", top_leaves, 8192)
     callback = _PROGRESS(lambda permille, _: progress(permille)) if progress else _PROGRESS()
     sig = ctypes.create_string_buffer(5777)
-    _check_result(_lib.p2mr_shrincs_sign(seckey, msg, len(msg), opt_rand, top_leaves, callback, None, sig))
+    _check_result(
+        _lib.p2mr_shrincs_sign(seckey, msg, len(msg), ctx, len(ctx), opt_rand, top_leaves, callback, None, sig)
+    )
     return sig.raw
 
 

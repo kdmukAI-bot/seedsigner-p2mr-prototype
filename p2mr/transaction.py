@@ -15,29 +15,23 @@ from embit.psbt import PSBT
 from p2mr.wallet import (
     BRANCH__CHANGE,
     BRANCH__RECEIVE,
-    KEY_TYPE__SHRINCS,
-    SIGNATURE_TYPE__P521,
-    SIGNATURE_TYPE__SHRINCS,
+    SCHEME__SHRINCS,
+    SIGHASH_ALL,
+    SIGHASH_DEFAULT,
     p2mr_address,
 )
 
-SIGHASH_DEFAULT = 0x00
-SIGHASH_ALL = 0x01
-
 # BIP-371 has no field for a control block without an internal key, so SHRINCSnet's
-# software carries leaves and signatures in proprietary fields with the prefix "p2mr".
+# software carries leaves and signatures in proprietary fields with the prefix "p2mr". A
+# signature field is named by the public key as the script pushes it (a hybrid key whole)
+# and the leaf hash. SHRINCSnet's software has no HashCover leaves yet: the prototype
+# carries them in the same fields, one for each of a leaf's keys.
 PSBT_LEAF_SCRIPT_PREFIX = b"\xfc\x04p2mr\x00"  # + control block -> leaf script
 PSBT_SIGNATURE_PREFIX = b"\xfc\x04p2mr\x01"  # + public key + leaf hash -> signature
 
 # PROTOTYPE FIELD, on inputs and change outputs: the number of the wallet's address, in the
 # place of a BIP-32 path. One byte for the branch, then the index in 4 bytes, little-endian.
 PSBT_ADDRESS_NUMBER = b"\xfc\x0aseedsigner\x00"
-
-# The size of each signature as it goes in the witness
-WITNESS_SIGNATURE_SIZE = {
-    SIGNATURE_TYPE__SHRINCS: 5778,  # its hash type byte is mandatory
-    SIGNATURE_TYPE__P521: 132,
-}
 
 # Bitcoin Core's default minimum, in sats per 1000 vbytes. Nodes don't relay anything
 # lower.
@@ -79,8 +73,8 @@ class P2MRNoSignatureTypeError(P2MRError):
 def p2mr_sighash(tx, input_index, amounts, script_pubkeys, leaf_hash, key_version, hash_type):
     """
     BIP-342's signature hash for a script path spend that commits to everything
-    (SIGHASH_DEFAULT or SIGHASH_ALL). In the PQC leaf version, key_version is the type of the
-    key. embit's sighash_taproot() always has a key_version of zero.
+    (SIGHASH_DEFAULT or SIGHASH_ALL), with any key_version. embit's sighash_taproot()
+    always has a key_version of zero.
     """
     h = hashes.tagged_hash_init("TapSighash", b"\x00")
     h.update(bytes([hash_type]))
@@ -183,7 +177,7 @@ class P2MRTransaction:
             offered = on_this_input if offered is None else [t for t in offered if t in on_this_input]
 
         # In the wallet's order. A coordinator that offers one leaf has made the choice;
-        # if it offers both, the user has to.
+        # if it offers more, the user has to.
         self.signature_types = offered or []
         if not self.signature_types:
             raise P2MRNoSignatureTypeError()
@@ -210,11 +204,26 @@ class P2MRTransaction:
             offered.append(leaf.signature_type)
         return [leaf.signature_type for leaf in address.leaves if leaf.signature_type in offered]
 
+    def _leaf(self, signature_type):
+        """The leaf of that type. Every address's has the same sizes and schemes."""
+        return self._addresses[0].leaf(signature_type)
+
+    def signature_size(self, signature_type):
+        """The size of one input's signatures, all of them together. Always the same."""
+        return self._leaf(signature_type).signature_size
+
+    def schemes(self, signature_type):
+        """The schemes that sign, in the order that sign() runs them: weakest first."""
+        return self._leaf(signature_type).schemes
+
     def vsize(self, signature_type):
-        """The size of the finished transaction, which the signature type mostly decides."""
-        leaf = self._addresses[0].leaf(signature_type)  # the same size for every address
-        stack = (WITNESS_SIGNATURE_SIZE[signature_type], len(leaf.script), len(leaf.control_block))
-        witness = 1 + sum(len(compact.to_bytes(size)) + size for size in stack)
+        """
+        The size of the finished transaction. Exact: every signature of every scheme has
+        a fixed size, and the signature type decides the rest of the witness.
+        """
+        leaf = self._leaf(signature_type)
+        stack = [item.size for item in leaf.items] + [len(leaf.script), len(leaf.control_block)]
+        witness = len(compact.to_bytes(len(stack))) + sum(len(compact.to_bytes(size)) + size for size in stack)
         weight = 4 * len(self.tx.serialize()) + 2 + witness * len(self.tx.vin)
         return (weight + 3) // 4
 
@@ -229,16 +238,15 @@ class P2MRTransaction:
         """
         return self.fee * 1000 < MIN_RELAY_FEE_RATE * self.vsize(signature_type)
 
-    def sighash(self, input_index, signature_type):
-        is_shrincs = signature_type == SIGNATURE_TYPE__SHRINCS
+    def sighash(self, input_index, leaf, item):
         return p2mr_sighash(
             self.tx,
             input_index,
             self._amounts,
             [address.script_pubkey for address in self._addresses],
-            self._addresses[input_index].leaf(signature_type).hash,
-            KEY_TYPE__SHRINCS if is_shrincs else 0,
-            SIGHASH_ALL if is_shrincs else SIGHASH_DEFAULT,
+            leaf.hash,
+            item.key_version,
+            item.hash_type,
         )
 
     def sign(self, signature_type, progress=None):
@@ -246,22 +254,45 @@ class P2MRTransaction:
         Signs every input. Returns a new psbt with the signatures and nothing else that the
         coordinator already has, to keep the QR code small.
 
-        progress is called with a value from 0 to 1000 across all of the inputs.
+        One scheme at a time, weakest first, for every input: a hybrid's later parts sign
+        the earlier ones, which are all there by then. progress is called with the scheme's
+        number in schemes() and a value from 0 to 1000: SHRINCS's across all of its
+        signatures, and 1000 once each scheme is done.
         """
         if signature_type not in self.signature_types:
             raise P2MRNoSignatureTypeError(signature_type)
-        count = len(self.tx.vin)
-        signed = PSBT(self.tx)
-        for i, address in enumerate(self._addresses):
-            on_progress = None
-            if progress:
-                on_progress = lambda permille, i=i: progress((1000 * i + permille) // count)  # noqa: E731
-            sig = address.sign(signature_type, self.sighash(i, signature_type), os.urandom(32), on_progress)
-            if signature_type == SIGNATURE_TYPE__SHRINCS:
-                sig += bytes([SIGHASH_ALL])
+        leaves = [address.leaf(signature_type) for address in self._addresses]
+        # For each input, each witness item's signature hash, then its signatures so far
+        signed_parts = [[self.sighash(i, leaf, item) for item in leaf.items] for i, leaf in enumerate(leaves)]
+        hash_size = len(signed_parts[0][0])
 
-            leaf = address.leaf(signature_type)
+        for step, scheme in enumerate(self.schemes(signature_type)):
+            jobs = []  # (input, item number)
+            for i, leaf in enumerate(leaves):
+                jobs += [(i, n) for n, item in enumerate(leaf.items) if scheme in item.schemes]
+            for done, (i, n) in enumerate(jobs):
+                on_progress = None
+                if progress and scheme == SCHEME__SHRINCS:
+                    on_progress = lambda permille, step=step, done=done, count=len(jobs): progress(  # noqa: E731
+                        step, (1000 * done + permille) // count
+                    )
+                item = leaves[i].items[n]
+                sig = self._addresses[i].sign(
+                    scheme, signed_parts[i][n], os.urandom(32), item.shrincs_context, on_progress
+                )
+                signed_parts[i][n] += sig
+            if progress:
+                progress(step, 1000)
+
+        signed = PSBT(self.tx)
+        for i, leaf in enumerate(leaves):
+            fields = {}
+            for item, parts in zip(leaf.items, signed_parts[i]):
+                sig = parts[hash_size:]
+                if item.hash_type != SIGHASH_DEFAULT:
+                    sig += bytes([item.hash_type])
+                fields[PSBT_SIGNATURE_PREFIX + item.key + leaf.hash] = sig
             # embit gives every new input the same default dict, so assign a new one
             # rather than add to it
-            signed.inputs[i].unknown = {PSBT_SIGNATURE_PREFIX + leaf.key + leaf.hash: sig}
+            signed.inputs[i].unknown = fields
         return signed

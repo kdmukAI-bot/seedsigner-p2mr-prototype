@@ -14,22 +14,23 @@ index eafcf3a..34d1da9 100644
      s_lvgl_inited = true;
  
 diff --git a/native/python_bindings/module.cpp b/native/python_bindings/module.cpp
-index 45d278c..980be56 100644
+index 45d278c..e1eed1c 100644
 --- a/native/python_bindings/module.cpp
 +++ b/native/python_bindings/module.cpp
-@@ -61,6 +61,7 @@ static PyMethodDef methods[] = {
+@@ -61,6 +61,8 @@ static PyMethodDef methods[] = {
      {"qr_display_is_tip_active", py_qr_display_is_tip_active, METH_NOARGS, "True while the QR brightness tip/panel is up; the animation driver holds while true."},
      {"opening_splash_screen", py_opening_splash_screen, METH_VARARGS, "Build the opening splash (optional cfg localizes version/sponsor + toggles partner logos); emits button_selected(-1, 'splash_complete') on completion."},
      {"loading_spinner_screen", py_loading_spinner_screen, METH_VARARGS, "Build the self-animating loading spinner (optional cfg {'text':...}); pure builder, fire-and-forget — no result, torn down when the next screen loads."},
 +    {"loading_spinner_set_progress", py_loading_spinner_set_progress, METH_VARARGS, "loading_spinner_set_progress(percent): advance the progress bar of a live loading_spinner_screen built with cfg 'progress'. Only posts the percentage; a 100 ms LVGL timer puts the latest one on the screen. No-op unless such a screen is showing."},
++    {"loading_spinner_set_step", py_loading_spinner_set_step, METH_VARARGS, "loading_spinner_set_step(step): move on the checklist of a live loading_spinner_screen built with cfg 'steps'; the rows before this step get a check mark. Only posts the step, as loading_spinner_set_progress does. No-op unless such a screen is showing."},
      {"psbt_overview_screen", py_psbt_overview_screen, METH_VARARGS, "Build the animated PSBT transaction-overview pictogram (inputs->center bar->destinations) + BtcAmount headline; result is button_selected (Review details) or back."},
      {"psbt_address_details_screen", py_psbt_address_details_screen, METH_VARARGS, "Build the per-recipient address-review screen (amount over the full wrapped address; cfg requires 'address'); result is button_selected or back."},
      {"psbt_change_details_screen", py_psbt_change_details_screen, METH_VARARGS, "Build the change/self-receive review screen (amount + address-type label + address + optional 'Address verified!'; cfg requires 'address'); result is button_selected or back."},
 diff --git a/native/python_bindings/module_internal.h b/native/python_bindings/module_internal.h
-index df82143..62a10c6 100644
+index df82143..eed8aae 100644
 --- a/native/python_bindings/module_internal.h
 +++ b/native/python_bindings/module_internal.h
-@@ -164,6 +164,19 @@ PyObject *py_io_test_set_capture_state(PyObject *self, PyObject *args);
+@@ -164,6 +164,21 @@ PyObject *py_io_test_set_capture_state(PyObject *self, PyObject *args);
  // io_test_screen camera plane (SCREENS-9): report the square side + blit a host still.
  PyObject *py_io_test_get_camera_plane_dims(PyObject *self, PyObject *args);
  PyObject *py_io_test_blit_camera(PyObject *self, PyObject *args);
@@ -39,18 +40,20 @@ index df82143..62a10c6 100644
 +// nothing.
 +extern "C" void io_test_get_camera_plane_dims(int *width, int *height);
 +extern "C" void io_test_blit_camera(const uint8_t *rgb565, size_t nbytes);
-+// loading_spinner_screen companion (the prototype's progress bar): post a percentage,
-+// which a 100 ms LVGL timer puts on the screen. loading_spinner_progress_init() creates
-+// the timer (ensure_lvgl_runtime); loading_spinner_progress_clear() drops a percentage
-+// posted for the screen that a new one replaces.
++// loading_spinner_screen companions (the prototype's progress bar and checklist): post a
++// percentage or a step, which a 100 ms LVGL timer puts on the screen.
++// loading_spinner_progress_init() creates the timer (ensure_lvgl_runtime);
++// loading_spinner_progress_clear() drops what was posted for the screen that a new one
++// replaces.
 +PyObject *py_loading_spinner_set_progress(PyObject *self, PyObject *args);
++PyObject *py_loading_spinner_set_step(PyObject *self, PyObject *args);
 +void loading_spinner_progress_init();
 +void loading_spinner_progress_clear();
  PyObject *py_debug_last_path(PyObject *self, PyObject *args);
  // Mark a successful build in the shared _debug_last_path breadcrumb (for peer
  // subsystems whose builders live outside screens.cpp, e.g. camera_preview.cpp).
 diff --git a/native/python_bindings/screens.cpp b/native/python_bindings/screens.cpp
-index d63bd30..2c8b007 100644
+index d63bd30..05c37da 100644
 --- a/native/python_bindings/screens.cpp
 +++ b/native/python_bindings/screens.cpp
 @@ -29,6 +29,7 @@
@@ -104,7 +107,7 @@ index d63bd30..2c8b007 100644
          s_last_path = "compiled";
      } catch (const std::exception &e) {
          PyErr_SetString(PyExc_RuntimeError, e.what());
-@@ -363,6 +370,44 @@ SCREEN_BINDING_OPTIONAL_CFG(opening_splash_screen)
+@@ -363,6 +370,65 @@ SCREEN_BINDING_OPTIONAL_CFG(opening_splash_screen)
  // seedsigner/docs/architecture/loading-screen-native-integration.md.
  SCREEN_BINDING_OPTIONAL_CFG(loading_spinner_screen)
  
@@ -113,10 +116,16 @@ index d63bd30..2c8b007 100644
 +// and an LVGL timer on the pump thread puts the latest one on the screen. The signer
 +// reports progress from the app's thread while it signs; taking the LVGL lock there would
 +// make it wait for frames to finish drawing.
++// The checklist step works the same way.
 +static std::atomic<int> s_spinner_progress{-1};
++static std::atomic<int> s_spinner_step{-1};
 +
 +static void spinner_progress_timer_cb(lv_timer_t *timer) {
 +    (void)timer;
++    int step = s_spinner_step.exchange(-1);
++    if (step >= 0) {
++        loading_spinner_set_step(step);
++    }
 +    int percent = s_spinner_progress.exchange(-1);
 +    if (percent >= 0) {
 +        loading_spinner_set_progress(percent);
@@ -127,11 +136,13 @@ index d63bd30..2c8b007 100644
 +// bar moves about 10 times a second, as on the ESP32-P4.
 +void loading_spinner_progress_init() {
 +    s_spinner_progress.store(-1);
++    s_spinner_step.store(-1);
 +    lv_timer_create(spinner_progress_timer_cb, 100, NULL);
 +}
 +
 +void loading_spinner_progress_clear() {
 +    s_spinner_progress.store(-1);
++    s_spinner_step.store(-1);
 +}
 +
 +// loading_spinner_set_progress(percent: int) -> None. Advance the progress bar on the
@@ -146,10 +157,23 @@ index d63bd30..2c8b007 100644
 +    Py_RETURN_NONE;
 +}
 +
++// loading_spinner_set_step(step: int) -> None. Move on the checklist of the live loading
++// screen: the rows before this step get a check mark. Does nothing unless one is showing
++// that was built with "steps".
++PyObject *py_loading_spinner_set_step(PyObject *self, PyObject *args) {
++    (void)self;
++    int step = 0;
++    if (!PyArg_ParseTuple(args, "i", &step)) {
++        return NULL;
++    }
++    s_spinner_step.store(step < 0 ? 0 : step);
++    Py_RETURN_NONE;
++}
++
  // --- PSBT transaction review ----------------------------------------------
  // The native screens SeedSigner's PSBT-review flow walks through, each emitting
  // button_selected (back = index 1000) like the other button-list screens. They follow
-@@ -542,9 +587,9 @@ PyObject *py_button_list_screen(PyObject *self, PyObject *args) {
+@@ -542,9 +608,9 @@ PyObject *py_button_list_screen(PyObject *self, PyObject *args) {
      try {
          validate_button_list_cfg(cfg);
          require_lvgl_runtime();
@@ -161,7 +185,7 @@ index d63bd30..2c8b007 100644
          button_list_screen((void *)cfg_json.c_str());
          s_last_path = "compiled";
      } catch (const std::exception &e) {
-@@ -579,6 +624,8 @@ PyObject *py_settings_locale_picker_screen(PyObject *self, PyObject *args) {
+@@ -579,6 +645,8 @@ PyObject *py_settings_locale_picker_screen(PyObject *self, PyObject *args) {
  
      try {
          require_lvgl_runtime();
@@ -170,7 +194,7 @@ index d63bd30..2c8b007 100644
          LvglLockGuard _lvgl_guard;
  
          // Point the picker's endonym-image provider at the filesystem pack store —
-@@ -598,7 +645,6 @@ PyObject *py_settings_locale_picker_screen(PyObject *self, PyObject *args) {
+@@ -598,7 +666,6 @@ PyObject *py_settings_locale_picker_screen(PyObject *self, PyObject *args) {
          picker_ctx.font_dir = font_dir;
          locale_picker_set_image_provider(fs_pack_provider, &picker_ctx);
  
@@ -178,7 +202,7 @@ index d63bd30..2c8b007 100644
          settings_locale_picker_screen((void *)cfg_json.c_str());
          s_last_path = "compiled";
      } catch (const std::exception &e) {
-@@ -714,6 +760,18 @@ PyObject *py_io_test_set_capture_state(PyObject *self, PyObject *args) {
+@@ -714,6 +781,18 @@ PyObject *py_io_test_set_capture_state(PyObject *self, PyObject *args) {
      Py_RETURN_NONE;
  }
  

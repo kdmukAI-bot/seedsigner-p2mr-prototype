@@ -47,6 +47,12 @@ export function forget() {
 
 const receiveKeys = (text) => text.split('/')[0];
 
+function checkFeeRate(feeRate) {
+  if (!Number.isFinite(feeRate) || feeRate < 0.1 || feeRate > 1000) {    // the coordinator's limits too
+    throw new Error('Enter a fee rate from 0.1 to 1000 sat/vB.');
+  }
+}
+
 export class Wallet {
   /* `text` is what the SeedSigner exports. `key` may be a test key. The wallet keeps it if it
    * is the key behind this wallet, and can then make as many change addresses as it needs.
@@ -123,28 +129,39 @@ export class Wallet {
     } while (checked <= status.change_used);
     this.transactions = transactions;
     this.knownSeen = knownSeen;
+    this.coins = status.coins.length;
 
     let pending = 0;
     for (const { outpoint, sats } of status.coins) {
       const txid = outpoint.split(':')[0];
       if (!(history.get(txid) ?? await explorer.isConfirmed(txid).catch(() => false))) pending += sats;
     }
-    return { sats: status.sats, pending, isComplete };
+    return { sats: status.sats, pending, isComplete, coins: this.coins };
   }
 
   /* Returns the unsigned psbt's bytes, its fee, and its change: the sats and the number of the
    * change address.
    */
-  async create({ address, sats, feeRate, signature, message }) {
+  async create({ address, sats, inputs, feeRate, signature, message }) {
     if (!address) throw new Error("Enter the recipient's address.");
     if (!Number.isSafeInteger(sats) || sats < 330) throw new Error('Enter an amount of at least 330 sats.');
-    if (!Number.isFinite(feeRate) || feeRate < 0.1 || feeRate > 1000) {    // the coordinator's limits too
-      throw new Error('Enter a fee rate from 0.1 to 1000 sat/vB.');
-    }
+    if (!Number.isSafeInteger(inputs) || inputs < 1) throw new Error('Enter how many coins to spend.');
+    checkFeeRate(feeRate);
     const { psbt, fee, change } = await this.ask('create', {
-      address, sats, signature, message, fee_rate: feeRate, transactions: [...this.transactions.values()],
+      address, sats, inputs, signature, message, fee_rate: feeRate, transactions: [...this.transactions.values()],
     });
     return { psbt: fromHex(psbt), fee, change };
+  }
+
+  /* A psbt that spends every coin into `count` coins of random sizes at the receive address.
+   * Returns its bytes and its fee, and no change.
+   */
+  async split({ count, feeRate, signature }) {
+    checkFeeRate(feeRate);
+    const { psbt, fee } = await this.ask('split', {
+      count, signature, fee_rate: feeRate, transactions: [...this.transactions.values()],
+    });
+    return { psbt: fromHex(psbt), fee, change: { index: null, sats: 0 } };
   }
 
   async broadcast({ txid, hex }) {
@@ -156,6 +173,16 @@ export class Wallet {
   remember(txid, hex) {
     this.known.set(txid, hex);
     sessionStorage.setItem(STORED_KNOWN, JSON.stringify([...this.known]));
+  }
+
+  /* Signs with the test key behind this wallet, through the HashCover secp256k1 leaf: for the
+   * page's own transactions, such as a split. A SeedSigner's seed never reaches the page, so
+   * only a test key that the page made can sign here.
+   */
+  async signWithTestKey(psbt) {
+    if (!this.key) throw new Error('Only a test key made on this page can sign here.');
+    const { psbt: signed } = await this.ask('sign_with_test_key', { unsigned: toHex(psbt), words: this.key.words });
+    return fromHex(signed);
   }
 
   /* Checks the signatures. Returns the transaction's hex, txid, vsize, fee, and signatures. */

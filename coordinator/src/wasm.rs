@@ -112,9 +112,24 @@ fn answer(request: &[u8]) -> Result<Value> {
                 decimal(&request, "fee_rate")?,
                 text(&request, "signature")?.parse()?,
                 request["message"].as_str(),
+                request["inputs"].as_u64().map(|count| count as usize),
             )?;
             summary["psbt"] = json!(psbt.serialize().to_lower_hex_string());
             summary
+        }
+        "split" => {
+            let (psbt, mut summary) = coordinator.split(
+                number(&request, "count")? as usize,
+                decimal(&request, "fee_rate")?,
+                text(&request, "signature")?.parse()?,
+            )?;
+            summary["psbt"] = json!(psbt.serialize().to_lower_hex_string());
+            summary
+        }
+        "sign_with_test_key" => {
+            let mnemonic: Mnemonic = text(&request, "words")?.parse()?;
+            let signed = coordinator.sign_with_test_key(&psbt(&request, "unsigned")?, &mnemonic)?;
+            json!({ "psbt": signed.serialize().to_lower_hex_string() })
         }
         "finalize" => {
             let (hex, mut summary) =

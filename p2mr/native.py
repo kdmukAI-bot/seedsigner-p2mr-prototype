@@ -3,7 +3,7 @@ The native signer: the `p2mr_signer` module built into the firmware on MicroPyth
 desktop shared library through ctypes on CPython. Both offer the functions below.
 
     shrincs_keygen(seed, depth) -> (seckey, pubkey, top_leaves)
-    shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None) -> signature
+    shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None, ctx=b"") -> signature
     shrincs_verify(pubkey, msg, sig, ctx=b"") -> bool
     p521_seckey(material) -> seckey
     p521_pubkey(seckey) -> pubkey

@@ -50,8 +50,9 @@ typedef void (*p2mr_progress_cb)(uint16_t permille, void *userdata);
  * secret key has the draft's 82-byte layout: sk_seed, sk_prf, pk_seed, sl_root, the shape
  * and depth bytes, and sf_root.
  *
- * The prototype uses depth 0, which has no stateful signatures at all. Other depths are
- * here so that the tests can reproduce the draft's published key generation vectors.
+ * The SHRINCS BIP forbids depth 0, so the prototype uses depth 1, the smallest stateful
+ * tree, and never signs with it. Other depths are here so that the tests can reproduce
+ * the draft's published key generation vectors.
  *
  * `top_leaves` is NULL, or gets P2MR_SHRINCS_TOP_LEAVES_SIZE bytes that make signing with
  * this key faster. Every signature needs these same leaves. They are not secret.
@@ -61,14 +62,16 @@ int p2mr_shrincs_keygen(const uint8_t seed[P2MR_SHRINCS_SEED_SIZE], uint8_t dept
                         uint8_t pubkey[P2MR_SHRINCS_PUBKEY_SIZE], uint8_t *top_leaves);
 
 /*
- * The draft's shrincs_sign() with no state counter and an empty context. `opt_rand` is 16
- * random bytes, or NULL for a deterministic signature. `top_leaves` is what key
- * generation gave for this key, or NULL to compute those leaves again. The signature is
- * the same either way. It is verified before this returns, and wiped if that fails, as it
- * does with the wrong leaves.
+ * The draft's shrincs_sign() with no state counter. `ctx` is the context string, of up to
+ * 255 bytes: empty in the PQC leaf version of P2MR, "bitcoin/tapscript" for HashCover's
+ * OP_CHECKSHRINCS. `opt_rand` is 16 random bytes, or NULL for a deterministic signature.
+ * `top_leaves` is what key generation gave for this key, or NULL to compute those leaves
+ * again. The signature is the same either way. It is verified before this returns, and
+ * wiped if that fails, as it does with the wrong leaves.
  */
 int p2mr_shrincs_sign(const uint8_t seckey[P2MR_SHRINCS_SECKEY_SIZE], const uint8_t *msg,
-                      size_t msg_len, const uint8_t *opt_rand, const uint8_t *top_leaves,
+                      size_t msg_len, const uint8_t *ctx, size_t ctx_len,
+                      const uint8_t *opt_rand, const uint8_t *top_leaves,
                       p2mr_progress_cb progress, void *userdata,
                       uint8_t sig[P2MR_SHRINCS_SIG_SIZE]);
 

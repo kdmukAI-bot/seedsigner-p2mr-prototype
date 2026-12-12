@@ -43,7 +43,8 @@ mod cli {
         Create {
             #[clap(flatten)]
             coins: Coins,
-            /// p521, shrincs, or either (the signer chooses, and the fee allows for both).
+            /// One signature option (such as shrincs_p521), or any (the signer chooses, and
+            /// the fee allows for the largest).
             #[clap(long)]
             signature: Signature,
             /// In sats per vbyte, such as 2.1.
@@ -52,8 +53,27 @@ mod cli {
             /// Text for an OP_RETURN output, which anyone can read.
             #[clap(long)]
             message: Option<String>,
+            /// How many coins to spend, the largest first. Without it, as few as needed.
+            #[clap(long)]
+            inputs: Option<usize>,
             address: String,
             sats: u64,
+            psbt: PathBuf,
+        },
+        /// Write an unsigned psbt that spends every coin into coins of random sizes, all to
+        /// the receive address.
+        Split {
+            #[clap(flatten)]
+            coins: Coins,
+            /// As for create.
+            #[clap(long)]
+            signature: Signature,
+            /// In sats per vbyte, such as 2.1.
+            #[clap(long, default_value = "1")]
+            fee_rate: f64,
+            /// How many coins to make.
+            #[clap(long, default_value = "10")]
+            count: usize,
             psbt: PathBuf,
         },
         /// Combine the signer's psbt with the one it was made from, check every signature,
@@ -91,12 +111,26 @@ mod cli {
                 signature,
                 fee_rate,
                 message,
+                inputs,
                 address,
                 sats,
                 psbt: path,
             } => {
                 let (psbt, mut summary) =
-                    open(&coins)?.create(&address, sats, fee_rate, signature, message.as_deref())?;
+                    open(&coins)?.create(&address, sats, fee_rate, signature, message.as_deref(), inputs)?;
+                let bytes = psbt.serialize();
+                summary["bytes"] = json!(bytes.len());
+                println!("{summary}");
+                fs::write(path, bytes)?;
+            }
+            Command::Split {
+                coins,
+                signature,
+                fee_rate,
+                count,
+                psbt: path,
+            } => {
+                let (psbt, mut summary) = open(&coins)?.split(count, fee_rate, signature)?;
                 let bytes = psbt.serialize();
                 summary["bytes"] = json!(bytes.len());
                 println!("{summary}");

@@ -136,7 +136,7 @@ dependencies = [
 [[package]]
 name = "bdk_p521"
 version = "0.1.0"
-source = "git+https://github.com/shrincsnet/bdk-dev?rev=88a2202a87c4cce92db474c5c0c4997ada2d4cab#88a2202a87c4cce92db474c5c0c4997ada2d4cab"
+source = "git+https://github.com/shrincsnet/bdk-dev?rev=6c7e049a3416cc3ff1b635511419d62daefa0aec#6c7e049a3416cc3ff1b635511419d62daefa0aec"
 dependencies = [
  "p521",
  "sha2",
@@ -145,7 +145,7 @@ dependencies = [
 [[package]]
 name = "bdk_shrincs"
 version = "0.1.0"
-source = "git+https://github.com/shrincsnet/bdk-dev?rev=88a2202a87c4cce92db474c5c0c4997ada2d4cab#88a2202a87c4cce92db474c5c0c4997ada2d4cab"
+source = "git+https://github.com/shrincsnet/bdk-dev?rev=6c7e049a3416cc3ff1b635511419d62daefa0aec#6c7e049a3416cc3ff1b635511419d62daefa0aec"
 dependencies = [
  "bitcoin_hashes",
 ]
@@ -165,7 +165,7 @@ dependencies = [
 [[package]]
 name = "bdk_wallet"
 version = "4.0.0-alpha.0"
-source = "git+https://github.com/shrincsnet/bdk-dev?rev=88a2202a87c4cce92db474c5c0c4997ada2d4cab#88a2202a87c4cce92db474c5c0c4997ada2d4cab"
+source = "git+https://github.com/shrincsnet/bdk-dev?rev=6c7e049a3416cc3ff1b635511419d62daefa0aec#6c7e049a3416cc3ff1b635511419d62daefa0aec"
 dependencies = [
  "bdk_chain",
  "bdk_p521",

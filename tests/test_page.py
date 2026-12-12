@@ -13,6 +13,7 @@ explorer, and fails if the page asks for anything else.
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -104,6 +105,7 @@ class Faucet:
     """Answers in place of SHRINCSnet's MCP server. The coins arrive without a block."""
     def __init__(self):
         self.is_empty = False
+        self.txids = []
 
     def handle(self, route, request):
         headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type, Accept"}
@@ -118,6 +120,7 @@ class Faucet:
             name = regtest.fund(claim["address"], claim["sats"], mined=False)
             with open(os.path.join(regtest.WORK, name)) as f:
                 txid = regtest.Transaction.parse(bytes.fromhex(f.read())).txid().hex()
+            self.txids.append(txid)
             result = dict(content=[dict(type="text", text=json.dumps(dict(txid=txid, sats=claim["sats"])))])
         route.fulfill(json=dict(jsonrpc="2.0", id=call["id"], result=result), headers=headers)
 
@@ -150,9 +153,13 @@ def film(path, texts):
 
 
 def read_page_qr(page):
-    """Reads the animated QR code off the page until the psbt is whole."""
+    """
+    Reads the animated QR code off the page until the psbt is whole. A psbt that offers all
+    eight leaves on three inputs takes about 55 frames, and some of them pass between two
+    snapshots.
+    """
     seen = []
-    for _ in range(60):
+    for _ in range(300):
         image = Image.open(io.BytesIO(page.locator("#qr").screenshot()))
         for symbol in pyzbar.decode(image, symbols=[pyzbar.ZBarSymbol.QRCODE]):
             if symbol.data.decode() not in seen:
@@ -207,6 +214,17 @@ def as_text(sats):
     return "{:,} sats".format(sats)
 
 
+def node_fee(txid):
+    """The node gives the fee of a mined transaction only from its block's undo data."""
+    if txid in regtest.cli("getrawmempool"):
+        return round(regtest.cli("getmempoolentry", txid)["fees"]["base"] * 10**8)
+    return round(regtest.cli("getrawtransaction", txid, 2)["fee"] * 10**8)
+
+
+def wait_for_balance(page, sats):
+    until(page, "document.querySelector('#balance').textContent === '%s'" % as_text(sats))
+
+
 def random_amount(page):
     """The amount in the form, which has to be in range and not the same as any before."""
     amount = int(page.input_value("#sats"))
@@ -227,6 +245,58 @@ def read_key(page):
     regtest.write("mnemonic.txt", words)
 
 
+def page_split(page, before, mined=True):
+    """
+    A test key's first coin, split by the page itself without the SeedSigner: 10 coins at the
+    receive address, through the HashCover secp256k1 leaf. Returns the balance after it and
+    the split's txid. Without `mined`, the split stays in the mempool.
+    """
+    until(page, "document.querySelector('#inputs').max === '10'", 30)
+    assert page.input_value("#inputs") == "1" and "has 10 coins" in page.inner_text("#inputs-note")
+    assert page.inner_text("#send-title") == "Send" and not page.is_visible("#split-fields")
+    receive = regtest.cli("validateaddress", page.inner_text("#address"))["scriptPubKey"]
+    splits = []
+    for txid in regtest.cli("getrawmempool"):
+        tx = regtest.cli("getrawtransaction", txid, 1)
+        if len(tx["vout"]) == 10 and set(out["scriptPubKey"]["hex"] for out in tx["vout"]) == set([receive]):
+            splits.append(tx)
+    (split,) = splits
+    # The signature, the script <X> OP_CHECKSIG, and a control block for a 0xc0 leaf
+    signature, script, control = split["vin"][0]["txinwitness"]
+    assert len(signature) == 2 * 64 and script.startswith("20") and script.endswith("ac") and len(script) == 2 * 34
+    assert control.startswith("c1"), control
+    print("   split by the page into", sorted(round(out["value"] * 10**8) for out in split["vout"]))
+    left = before - node_fee(split["txid"])
+    wait_for_balance(page, left)
+    if mined:
+        regtest.mine(split["txid"])
+    return left, split["txid"]
+
+
+def sign_split(page, camera, choice, before):
+    """
+    A split that the SeedSigner signs: 10 coins at the receive address. Returns the balance
+    after it.
+    """
+    assert page.inner_text("#send-title") == "Split into 10 coins" and page.is_visible("#split-fields")
+    for field in ("#recipient-fields", "#amount-field", "#inputs-field", "#add-message"):
+        assert not page.is_visible(field), field
+    receive = bytes.fromhex(regtest.cli("validateaddress", page.inner_text("#address"))["scriptPubKey"])
+    outputs = outputs_of(read_page_qr(page))
+    assert len(outputs) == 10 and set(script for _, script in outputs) == set([receive]), outputs
+    print("   split into", sorted(sats for sats, _ in outputs))
+    txid = sign_and_send(page, camera, "split", choice, split=True, mined=False)
+    left = before - node_fee(txid)
+    wait_for_balance(page, left)
+    # Back to payments, which spend 1 coin unless asked for more
+    assert page.inner_text("#send-title") == "Send" and page.is_visible("#recipient-fields")
+    assert not page.is_visible("#split-fields")
+    until(page, "document.querySelector('#inputs').max === '10'")
+    assert page.input_value("#inputs") == "1" and "has 10 coins" in page.inner_text("#inputs-note")
+    regtest.mine(txid)
+    return left
+
+
 def quick_start(page, camera, explorer, faucet):
     print("== quick start")
     explorer.fee_rate, explorer.is_slow = 2, True
@@ -241,21 +311,34 @@ def quick_start(page, camera, explorer, faucet):
     assert not page.is_visible("#sign") and not page.is_visible("#create")
     page.click("#advanced summary")
     page.check("input[value=p521]")
-    page.wait_for_selector("#sign:not([hidden])")
-    print("   from Start to the transaction's QR code: %.1f s" % (time.time() - start))
+    page.wait_for_selector("#sign:not([hidden])", timeout=30000)
+    print("   from Start to the payment's QR code: %.1f s" % (time.time() - start))
     assert page.is_visible("#send") and not page.is_visible("#create") and not page.is_visible("#message")
     assert page.is_checked("input[value=p521]")
-    follow_form(page, lambda: page.check("input[value=either]"))
+    follow_form(page, lambda: page.check("input[value=any]"))
     page.click("#advanced summary")
     photo(page, "quick-ready")
+    read_key(page)
+    assert page.inner_text("#address") == regtest.signer("address")
+    # The split still waits for a block when the payment that spends its coins goes out
+    left, split = page_split(page, 1_000_000, mined=False)
+
+    # A payment from three of the coins, with a message
+    psbt = follow_form(page, lambda: page.fill("#inputs", "3"))
+    assert len(PSBT.parse(psbt).inputs) == 3
     page.click("#add-message summary")
     assert "empty boxes" in type_message(page, " Olá, SHRINCSnet \U0001f680 ")
     photo(page, "quick-message")
-    read_key(page)
-    assert page.inner_text("#address") == regtest.signer("address")
-    left = 1_000_000 - random_amount(page) - 3273
-    sign_and_send(page, camera, "quick", "p521", balance=as_text(left), message="Olá, SHRINCSnet \U0001f680")
-    assert page.is_visible("#send") and page.inner_text("#balance") == as_text(left)
+    amount = random_amount(page)
+    assert split in regtest.cli("getrawmempool")
+    txid = sign_and_send(page, camera, "quick", "shrincs_p521_secp256k1", message="Olá, SHRINCSnet \U0001f680")
+    assert split in regtest.cli("getblock", regtest.cli("getbestblockhash"))["tx"]
+    assert len(regtest.cli("getrawtransaction", txid, 1)["vin"]) == 3
+    assert "\nInputs\n3\n" in page.inner_text("#summary")
+    left -= amount + node_fee(txid)
+    wait_for_balance(page, left)
+    assert page.is_visible("#send")
+    page.fill("#inputs", "1")
     balance = many_payments(page, camera, left)
     follow_fee_rate(page, explorer)
     explorer.is_slow = False
@@ -279,23 +362,29 @@ def without_address_lookups(page, camera, explorer):
     start = time.time()
     page.click("#start-quick")
     page.wait_for_selector("#sign:not([hidden])", timeout=40000)
-    print("   from Start to the transaction's QR code: %.1f s" % (time.time() - start))
-    assert page.inner_text("#balance") == "1,000,000 sats" and page.is_visible("#incomplete")
+    print("   from Start to the payment's QR code: %.1f s" % (time.time() - start))
+    assert page.is_visible("#incomplete")
     photo(page, "no-lookups")
     read_key(page)
-    left = 1_000_000 - random_amount(page) - 3209
-    sign_and_send(page, camera, "quick", "shrincs", balance=as_text(left))
+    left, _ = page_split(page, 1_000_000)
     assert page.is_visible("#incomplete")
-    # A reload knows as much, and the next payment spends the change
+    amount = random_amount(page)
+    txid = sign_and_send(page, camera, "quick", "shrincs")
+    left -= amount + node_fee(txid)
+    wait_for_balance(page, left)
+    assert page.is_visible("#incomplete")
+    # A reload knows as much, and the next payment uses the next change address
     page.reload()
-    until(page, "document.querySelector('#balance').textContent === '%s'" % as_text(left))
-    left -= random_amount(page) + 3209
+    wait_for_balance(page, left)
+    amount = random_amount(page)
     page.click("#create")
     page.wait_for_selector("#sign:not([hidden])")
-    sign_and_send(page, camera, "quick", "p521", change=1, balance=as_text(left))
+    txid = sign_and_send(page, camera, "quick", "p521", change=1)
+    left -= amount + node_fee(txid)
+    wait_for_balance(page, left)
     explorer.hangs = False
     page.reload()
-    until(page, "document.querySelector('#balance').textContent === '%s'" % as_text(left))
+    wait_for_balance(page, left)
     assert not page.is_visible("#incomplete")
 
 
@@ -406,18 +495,18 @@ def many_payments(page, camera, left):
             page.fill("#fee-rate", "0.1")
         page.click("#create")
         page.wait_for_selector("#sign:not([hidden])")
-        # BDK rounds up the fee for each part of the transaction on its own, which at 0.1
-        # sat/vB makes 22 sats instead of 20
-        left -= random_amount(page) + (22 if lowest else 394)
-        balance = as_text(left)
-        sign_and_send(page, camera, "p521", None, change=change, mined=False, balance=balance if change == 4 else None)
+        amount = random_amount(page)
+        txid = sign_and_send(page, camera, "p521", None, change=change, mined=False)
+        left -= amount + node_fee(txid)
         if lowest:
-            assert "Fee\n22 sats (0.11 sat/vB)" in page.inner_text("#summary")
+            # BDK rounds up the fee for each part of the transaction on its own
+            assert re.search(r"Fee\n\d+ sats \(0\.1\d sat/vB\)", page.inner_text("#summary")), page.inner_text("#summary")
             page.fill("#fee-rate", "")    # the next payment gets the explorer's rate
+    wait_for_balance(page, left)
     # The explorer still doesn't list the last payments
     page.reload()
-    until(page, "document.querySelector('#balance').textContent === '%s'" % balance)
-    return balance
+    wait_for_balance(page, left)
+    return as_text(left)
 
 
 def follow_fee_rate(page, explorer):
@@ -439,7 +528,8 @@ def follow_fee_rate(page, explorer):
     assert rate() == usual and not page.is_visible("#sign")
     explorer.fee_rate = 48
     note, _ = create()
-    assert rate() == 48 and note.startswith("Fee 77,016 sats."), note    # for 1,604.5 vB
+    # For 1,694.25 vB: the largest signatures, SHRINCS + P-521 + secp256k1
+    assert rate() == 48 and note.startswith("Fee 81,324 sats."), note
     explorer.fee_rate = 97
     before = read_page_qr(page)
     check_balance()
@@ -503,11 +593,11 @@ def spend(page, camera, signature, change, choice=None):
     if signature == "p521":
         page.fill("#recipient", regtest.FAUCET_ADDRESS)
         assert not page.is_visible("#random-note")
-    if signature == "either":
+    if signature == "any":
         page.click("#new-address")
     paid = page.input_value("#recipient")
     page.fill("#sats", "50000")
-    if not page.is_visible("input[value=either]"):
+    if not page.is_visible("input[value=any]"):
         page.click("#advanced summary")
     page.check("input[value=%s]" % signature)
     message = ""
@@ -537,14 +627,16 @@ def spend(page, camera, signature, change, choice=None):
         type_message(page, "Typed right after a reload")
         type_message(page, message)
     reload_while_signing(page)
-    sign_and_send(page, camera, signature, choice, change=change, message=message)
+    txid = sign_and_send(page, camera, signature, choice, change=change, message=message)
     # The next payment gets a new random recipient, but one typed in stays.
     assert (page.input_value("#recipient") == paid) == (signature == "p521")
     assert page.input_value("#sats") == "50000"
     assert paid in page.inner_text("#summary")
+    return txid
 
 
-def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined=True, message=""):
+def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined=True, message="", split=False):
+    """Returns the txid."""
     print("  ", page.inner_text("#unsigned-note"))
     photo(page, "sign-" + signature)
     frames = signed_frames(read_page_qr(page), choice)
@@ -557,8 +649,11 @@ def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined
     until(page, "!document.querySelector('#finish').hidden", 60)
     print("   scanned in %.1f s" % (time.time() - start))
     print("  ", page.inner_text("#summary").replace("\n", " "))
-    assert "sats to change address #%d\n" % change in page.inner_text("#summary")
     summary = page.inner_text("#summary")
+    if split:
+        assert "Coins\n10 at the receive address\n" in summary and "Change" not in summary, summary
+    else:
+        assert "sats to change address #%d\n" % change in summary, summary
     assert "\nMessage\n%s\n" % message in summary if message else "\nMessage\n" not in summary
     photo(page, "finish-" + signature)
     link = page.locator("#summary a")
@@ -576,11 +671,12 @@ def sign_and_send(page, camera, signature, choice, balance=None, change=0, mined
     assert page.input_value("#message") == ""
     assert txid in regtest.cli("getrawmempool")
     if not mined:
-        return
+        return txid
     regtest.mine(txid)
     until(page, "document.querySelector('#sent').textContent.startsWith('Confirmed')", 40)
     until(page, "document.querySelector('#pending').hidden")
     photo(page, "confirmed-" + signature)
+    return txid
 
 
 def main():
@@ -619,19 +715,37 @@ def main():
             until(page, "document.querySelector('#balance').textContent === '0 sats'")
             address = page.inner_text("#address")
             assert page.get_attribute("#faucet", "href") == "https://faucet.shrincsnet.com/?address=" + address
-            regtest.fund(address, 1_000_000)
-            page.click("#refresh")
+            # The faucet's coin stays whole: the SeedSigner's wallet is not split unasked
+            page.click("#claim")
             until(page, "document.querySelector('#balance').textContent === '1,000,000 sats'", 20)
+            page.wait_for_selector("#claim:not([disabled])")
+            assert page.inner_text("#send-title") == "Send" and not page.is_visible("#sign")
+            assert page.get_attribute("#inputs", "max") == "1" and len(faucet.txids) == 1
+            regtest.mine(faucet.txids[0])
+            page.click("#refresh")
+            until(page, "document.querySelector('#pending').hidden", 20)
             photo(page, "wallet")
 
-            assert page.is_checked("input[value=either]")
-            spend(page, camera, "shrincs", change=0)
-            spend(page, camera, "p521", change=1)
+            assert page.is_checked("input[value=any]")
+            assert page.input_value("#inputs") == "1" and page.inner_text("#inputs-note") == "This wallet has 1 coin."
+            left = 1_000_000 - 50_000 - node_fee(spend(page, camera, "shrincs", change=0))
+            left -= 50_000 + node_fee(spend(page, camera, "p521", change=1))
             # The browser remembers the wallet
             page.reload()
             page.wait_for_selector("#wallet:not([hidden])")
             assert page.inner_text("#address") == address and not page.is_visible("#sign")
-            until(page, "document.querySelector('#balance').textContent === '898,105 sats'")
+            wait_for_balance(page, left)
+
+            # A split on request, back to the payment, and then a split that the SeedSigner
+            # signs: this wallet's key is not one that the page made
+            page.click("#split")
+            page.wait_for_selector("#sign:not([hidden])")
+            assert page.inner_text("#send-title") == "Split into 10 coins" and len(outputs_of(read_page_qr(page))) == 10
+            page.click("#cancel-split")
+            assert page.inner_text("#send-title") == "Send" and not page.is_visible("#sign") and page.is_visible("#create")
+            page.click("#split")
+            page.wait_for_selector("#sign:not([hidden])")
+            left = sign_split(page, camera, "hashcover_secp256k1", left)
 
             assert not problems, problems
 
@@ -647,7 +761,7 @@ def main():
             print("too much:", page.inner_text("#error"))
             photo(page, "error")
 
-            spend(page, camera, "either", change=2, choice="shrincs")
+            spend(page, camera, "any", change=2, choice="hashcover_shrincs_secp256k1")
             page.click("#create")
             page.wait_for_selector("#error:not([hidden])")
             print("no change address left:", page.inner_text("#error"))

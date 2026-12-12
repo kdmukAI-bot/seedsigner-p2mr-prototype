@@ -2,7 +2,12 @@
 
 Signs Pay-to-Merkle-Root (P2MR) transactions for [SHRINCSnet](https://shrincsnet.com), a
 Bitcoin test network, from a SeedSigner-style offline signer. It supports stateless SHRINCS
-signatures (post-quantum) and Schnorr signatures over P-521.
+signatures (post-quantum), Schnorr signatures over P-521 and secp256k1, and hybrids that
+combine them. SHRINCSnet runs two competing proposals on one chain, and the signer offers the
+signature options of both: those of the
+[Delving Bitcoin design](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338),
+and those of [HashCover](https://hashcover.org/)'s `OP_CHECKSHRINCS` in tapscript. Eight options
+in all.
 
 **For a test network only.** The signature schemes are drafts, the code is unreviewed, and
 the way keys are derived will change.
@@ -45,16 +50,59 @@ that its `tools/wasm/build.sh` makes. `coordinator.wasm` is built from `coordina
 
 ## Addresses
 
-Every address has its own SHRINCS and P-521 keys, and the change from each payment goes to a
-change address that has not been used before. There is no xpub for these keys, so two parts of
-this are the prototype's own:
+Every address has its own SHRINCS, P-521, and secp256k1 keys, and the change from each payment
+goes to a change address that has not been used before. An address is a tree of eight leaves,
+one for each signature option, and any one of them can spend. S, P, and X are the address's
+SHRINCS, P-521, and x-only secp256k1 keys:
+
+| Option | Leaf version | Script | Signatures in the witness |
+|---|---|---|---|
+| SHRINCS | `0xc2` | `<0x01 S> OP_CHECKSIG` | 5,778 bytes |
+| SHRINCS + P-521 | `0xc2` | `<0x03 S P> OP_CHECKSIG` | 5,910 bytes |
+| SHRINCS + P-521 + secp256k1 | `0xc2` | `<0x07 S P X> OP_CHECKSIG` | 5,974 bytes |
+| P-521 | `0xc4` | `<P> OP_CHECKSIG` | 132 bytes |
+| P-521 + secp256k1 | `0xc4` | `<P X> OP_CHECKSIG` | 196 bytes |
+| HashCover SHRINCS | `0xc0` | `<S> OP_CHECKSHRINCS` | 5,777 bytes |
+| HashCover SHRINCS + secp256k1 | `0xc0` | `<X> OP_CHECKSIGVERIFY <S> OP_CHECKSHRINCS` | 5,841 bytes, in two witness items |
+| HashCover secp256k1 | `0xc0` | `<X> OP_CHECKSIG` | 64 bytes |
+
+The first five are the Delving design's, and have no name of their own; the last three are
+HashCover's. A stateless SHRINCS signature is always 5,777 bytes, a P-521 one 132, and a
+secp256k1 one 64, so each option's size is fixed: the signer shows the exact size and fee rate
+before it signs. The `0xc2` leaf version adds a hash type byte, which it requires.
+
+- **The Delving design's hybrids** are one key and one signature. The parts of the signature go
+  weakest first, and each part signs the transaction and the parts before it.
+- **HashCover has no hybrid keys.** Its hybrid is a script of two checks, and each signature
+  signs the transaction alone.
+
+The tree is balanced, with every leaf three levels down, so every option's spend carries the
+same Merkle path and the options' sizes compare directly. Every leaf with a SHRINCS key uses the
+same one, at the SHRINCS BIP's smallest allowed depth (1), and likewise for P-521 and secp256k1.
+No signature can stand in for another option's: each signs a message that commits to its own
+leaf and key version, and SHRINCS signs under a context of its leaf version's own. The signer
+signs SHRINCS only statelessly. [docs/knowledge/hashcover-signing.md](docs/knowledge/hashcover-signing.md)
+and [docs/knowledge/hybrid-signatures.md](docs/knowledge/hybrid-signatures.md) have the details.
+
+There is no xpub for these keys, so two parts of this are the prototype's own:
 
 - **The export** has the public keys of the first receive address and of three change addresses,
-  as `P2MR:` and then, for each address, the SHRINCS key and the P-521 key in hex, with `/`
-  between addresses. It is 920 characters, which fits in one QR code.
+  as `P2MR:` and then, for each address, the SHRINCS, P-521, and secp256k1 keys in hex, with `/`
+  between addresses. It is 1,176 characters, which fits in one QR code.
 - **A psbt field** on each input and change output says which address it uses (the proprietary
   prefix `seedsigner`, subtype 0, then one byte for receive or change and a 4-byte index). The
   signer derives that address from the seed and refuses the transaction if it doesn't match.
+
+## Signing on the SeedSigner
+
+The wallet page offers either one option or all eight. With all eight, the SeedSigner lists them
+by name and the user picks one. Next comes the approval screen, which shows the size of all of
+the signatures that the transaction will carry (every part of a hybrid, on every input) and the
+fee rate that the transaction pays with them.
+
+While it signs, the SeedSigner shows a checklist of the schemes. A scheme signs every input before
+the next one starts, the elliptic curves first: secp256k1 and P-521 take milliseconds and get
+their check marks almost at once. SHRINCS comes last, with one progress bar for all of the inputs.
 
 ## Build and test
 
@@ -202,8 +250,9 @@ OpenSSL's (Apache-2.0).
 A static page that takes a SeedSigner through a P2MR payment on SHRINCSnet. Any HTTPS host can
 serve the `web/` folder.
 
-- **Quick start:** the page makes a test key, gets coins from the faucet, and prepares a
-  transaction. The SeedSigner scans the key and the transaction, and signs.
+- **Quick start:** the page makes a test key, gets coins from the faucet, splits them into 10
+  coins of random sizes, and prepares a payment. The SeedSigner scans the key and the payment,
+  and signs.
 - **Step by step:** the SeedSigner exports its wallet, from a seed of its own or from a test key
   that the page made. The page gets only the public keys.
 
@@ -217,6 +266,16 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
 ```
 
 - **Changes:** the payment can still change while its QR code is on display. The code follows.
+- **Signature:** by default, the page offers all eight options and lets the SeedSigner choose.
+  The fee is then set for the largest option, SHRINCS + P-521 + secp256k1, and a smaller one
+  pays a higher rate. The page can also offer one option only.
+- **Coins:** a payment spends 1 coin by default, the largest, and up to all of the wallet's
+  coins. A test key's first coin from the faucet is split into 10 coins at its receive
+  address, to have several to spend at once: the page signs the split itself, with HashCover
+  secp256k1 (the smallest signature, and the one scheme that the page can sign with), and
+  broadcasts it. A SeedSigner's own wallet is never split unasked: "Split into 10 coins" makes
+  the split as a transaction for the SeedSigner to sign like a payment. Payments are always
+  the SeedSigner's.
 - **Fee rate:** each new payment gets the rate that SHRINCSnet's explorer recommends for the next
   block, unless you enter another: anything from 0.1 sat/vB (SHRINCSnet's minimum) to 1,000,
   decimals included. Once its QR code is on display, the rate changes only if you change it.
@@ -237,7 +296,10 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
   MCP server to make the claim. The faucet limits how often each IP address can ask, and people
   on the same network or VPN server share that limit. A group can take turns with one test key.
 - **Wallet code:** SHRINCSnet's library as WebAssembly. It gets random numbers from the page and
-  has no other access to it or to the network.
+  has no other access to it or to the network. The library has no HashCover leaves yet, so its
+  descriptors can't describe these addresses: the coordinator keeps the addresses and coins
+  itself, and checks HashCover signatures with the library's SHRINCS and secp256k1 code. The
+  library builds the transactions and checks the signatures of the Delving design's leaves.
 - **Test keys:** `coordinator/src/keys.rs` repeats the derivation in `p2mr/wallet.py`. The two
   have to stay the same.
 
@@ -261,8 +323,10 @@ docker run --rm -v "$PWD:/w" -w /w p2mr-coordinator --wallet wallet.txt --help
 
 - One receive address for each wallet, and three change addresses in the export. A real wallet
   needs a way to get more of both.
-- No stateful SHRINCS signatures, multisig, or keys that combine schemes (SHRINCS with P-521,
-  or either with secp256k1).
+- No stateful SHRINCS signatures or multisig.
+- SHRINCSnet's software carries P2MR leaves and signatures in psbt fields of its own (the
+  proprietary prefix `p2mr`). The prototype puts its HashCover leaves in the same fields, which
+  SHRINCSnet's software doesn't read for leaves of version `0xc0`.
 - The app's branch also fixes two bugs that are not specific to P2MR, both on MicroPython, each
   in a commit of its own: `encode_qr.py` took every display to be 240 pixels high and split
   animated QR codes into far too many frames, and the OP_RETURN screen crashed.

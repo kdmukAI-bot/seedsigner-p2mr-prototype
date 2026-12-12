@@ -12,22 +12,40 @@ from embit.psbt import PSBT  # noqa: E402
 from embit.script import Script  # noqa: E402
 from embit.transaction import Transaction, TransactionInput, TransactionOutput  # noqa: E402
 
+from embit.util import secp256k1  # noqa: E402
+
 from p2mr import native, transaction  # noqa: E402
 from p2mr.transaction import P2MRTransaction  # noqa: E402
 from p2mr.wallet import (  # noqa: E402
     BRANCH__CHANGE,
     BRANCH__RECEIVE,
+    SCHEME__P521,
+    SCHEME__SECP256K1,
+    SCHEME__SHRINCS,
+    SCHEME_SIGNATURE_SIZE,
+    SCHEMES,
+    SHRINCS_CONTEXT,
+    SIGNATURE_TYPE__HASHCOVER_SECP256K1,
+    SIGNATURE_TYPE__HASHCOVER_SHRINCS,
+    SIGNATURE_TYPE__HASHCOVER_SHRINCS_SECP256K1,
     SIGNATURE_TYPE__P521,
+    SIGNATURE_TYPE__P521_SECP256K1,
     SIGNATURE_TYPE__SHRINCS,
+    SIGNATURE_TYPE__SHRINCS_P521,
+    SIGNATURE_TYPE__SHRINCS_P521_SECP256K1,
+    SIGNATURE_TYPES,
     P2MRWallet,
 )
+
+ALL_TYPES = list(SIGNATURE_TYPES)
+ALL_LEAVES = tuple(range(len(ALL_TYPES)))
 
 # "abandon" x11 + "about", no passphrase
 SEED = bytes.fromhex(
     "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1"
     "9a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"
 )
-ADDRESS = "tb1zrmdh6zug86z2tvvg93uj5zlpw4vz2rw6plszfy4h846vjsmpnxls0m8k76"
+ADDRESS = "tb1zlvzm2q4394xxxg25uc7hssf55cdztlnffze40mlujsp88n6hqt9qmwptvl"
 DESTINATION = Script(b"\x00\x14" + b"\x07" * 20)
 RECEIVE_0 = (BRANCH__RECEIVE, 0)
 CHANGE_0 = (BRANCH__CHANGE, 0)
@@ -50,7 +68,7 @@ def number(address):
     return {transaction.PSBT_ADDRESS_NUMBER: bytes([address.branch]) + address.index.to_bytes(4, "little")}
 
 
-def make_psbt(amounts=(100000,), spend=40000, change=59000, leaves=(0, 1), inputs=(RECEIVE_0,), change_to=CHANGE_0):
+def make_psbt(amounts=(100000,), spend=40000, change=59000, leaves=ALL_LEAVES, inputs=(RECEIVE_0,), change_to=CHANGE_0):
     """The last of inputs (the addresses that are spent from) stands for any further ones."""
     owners = [wallet().get(*inputs[min(i, len(inputs) - 1)]) for i in range(len(amounts))]
     vin = [TransactionInput(bytes([i + 1]) * 32, i, sequence=0xFFFFFFFD) for i in range(len(amounts))]
@@ -78,9 +96,41 @@ def raises(error, func, *args):
     raise AssertionError("%s was not raised" % error.__name__)
 
 
-def read_script_vector(index):
+def script_key(script):
+    """The key of a script "<key> OP_CHECKSIG"."""
+    return script[2:-1] if script[0] == 0x4C else script[1:-1]
+
+
+def leaf_hash(version, script):
+    return hashes.tagged_hash("TapLeaf", bytes([version]) + compact.to_bytes(len(script)) + script)
+
+
+def secp256k1_verify(xonly, msg, sig):
+    point = secp256k1.ec_pubkey_parse(b"\x02" + xonly)
+    return secp256k1.schnorrsig_verify(sig, msg, secp256k1.xonly_pubkey_from_pubkey(point)[0])
+
+
+def verify_parts(schemes, keys, msg, sig, shrincs_context=b""):
+    """
+    Checks the signatures of a hybrid, weakest first, each of msg and the signatures before
+    it, as the node does. Returns what follows them: the hash type, if any.
+    """
+    signed = msg
+    for scheme in schemes:
+        part, sig = sig[: SCHEME_SIGNATURE_SIZE[scheme]], sig[SCHEME_SIGNATURE_SIZE[scheme] :]
+        if scheme == SCHEME__SECP256K1:
+            assert len(signed) == 32 and secp256k1_verify(keys[scheme], signed, part)
+        elif scheme == SCHEME__P521:
+            assert native.p521_verify(keys[scheme], signed, part)
+        else:
+            assert native.shrincs_verify(keys[scheme], signed, part, shrincs_context)
+        signed += part
+    return sig
+
+
+def read_script_vector(comment):
     with open("tests/data/p2mr_script_vectors.json") as f:
-        vec = json.load(f)[index]
+        vec = [v for v in json.load(f) if v["comment"] == comment][0]
     tx = Transaction.parse(bytes.fromhex(vec["tx"]))
     prevout = TransactionOutput.parse(bytes.fromhex(vec["prevout"]))
     return vec, tx, prevout
@@ -93,6 +143,7 @@ def test_addresses():
     assert len(set(a.encode() for a in addresses)) == 6
     assert len(set(a.shrincs_pubkey for a in addresses)) == 6
     assert len(set(a.p521_pubkey for a in addresses)) == 6
+    assert len(set(a.secp256k1_pubkey for a in addresses)) == 6
 
 
 def test_derives_only_what_it_needs():
@@ -110,31 +161,122 @@ def test_derives_only_what_it_needs():
 def test_export():
     """Every character has to fit a QR code's alphanumeric mode."""
     text = wallet().export()
-    assert text.startswith("P2MR:") and len(text) == 920, len(text)
+    assert text.startswith("P2MR:") and len(text) == 1176, len(text)
     assert all(c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" for c in text)
     keys = [bytes.fromhex(part) for part in text[5:].split("/")]
     addresses = [wallet().get(*n) for n in (RECEIVE_0, CHANGE_0, CHANGE_1, (BRANCH__CHANGE, 2))]
-    assert keys == [a.shrincs_pubkey + a.p521_pubkey for a in addresses]
+    assert keys == [a.shrincs_pubkey + a.p521_pubkey + a.secp256k1_pubkey for a in addresses]
 
 
 def test_sighash_matches_the_node():
-    """The node accepts these three signatures, so they have to verify against our hash."""
-    for index, comment, hash_type in ((2, "SHRINCS, stateless", 1), (54, "P-521", 0), (55, "P-521, SIGHASH_ALL", 1)):
-        vec, tx, prevout = read_script_vector(index)
-        assert vec["comment"] == comment and vec["error"] is None
+    """The node accepts these signatures, so they have to verify against our hash."""
+    # (comment, key_version, the schemes that the signature joins, the hash type)
+    for comment, key_version, schemes, hash_type in (
+        ("SHRINCS, stateless", 0x01, [SCHEME__SHRINCS], 1),
+        ("hybrid, stateless: the largest signature", 0x03, [SCHEME__P521, SCHEME__SHRINCS], 1),
+        ("hybrid secp256k1, stateless: the largest signature", 0x07, list(SCHEMES), 1),
+        ("P-521", 0, [SCHEME__P521], 0),
+        ("P-521, SIGHASH_ALL", 0, [SCHEME__P521], 1),
+        ("P-521+secp256k1", 0x06, [SCHEME__SECP256K1, SCHEME__P521], 0),
+        ("P-521+secp256k1, SIGHASH_ALL", 0x06, [SCHEME__SECP256K1, SCHEME__P521], 1),
+    ):
+        vec, tx, prevout = read_script_vector(comment)
         sig, script, control_block = tx.vin[0].witness.items
-        leaf_hash = hashes.tagged_hash(
-            "TapLeaf", bytes([control_block[0] & 0xFE]) + compact.to_bytes(len(script)) + script
-        )
-        is_shrincs = comment.startswith("SHRINCS")
         msg = transaction.p2mr_sighash(
-            tx, 0, [prevout.value], [prevout.script_pubkey], leaf_hash, 1 if is_shrincs else 0, hash_type
+            tx,
+            0,
+            [prevout.value],
+            [prevout.script_pubkey],
+            leaf_hash(control_block[0] & 0xFE, script),
+            key_version,
+            hash_type,
         )
-        key = script[1:-1]
-        if is_shrincs:
-            assert native.shrincs_verify(key[1:], msg, sig[:-1], b"")
+        key = script_key(script)
+        if key_version & 1:  # the PQC leaf version: SHRINCS key, P-521 key, secp256k1 key
+            assert key[0] == key_version
+            keys = {SCHEME__SHRINCS: key[1:49], SCHEME__P521: key[49:115], SCHEME__SECP256K1: key[115:]}
+        else:  # the ECC leaf version: P-521 key, secp256k1 key
+            keys = {SCHEME__P521: key[:66], SCHEME__SECP256K1: key[66:]}
+        rest = verify_parts(schemes, keys, msg, sig)
+        assert rest == (bytes([hash_type]) if hash_type else b""), comment
+
+    # HashCover: a stateless SHRINCS signature through OP_CHECKSHRINCS in a P2MR leaf, a
+    # secp256k1 signature in a P2MR leaf, and HashCover's own hybrid script, in a Taproot
+    # leaf. Its SHRINCS signature is stateful, which the prototype can't verify.
+    with open("tests/data/hashcover_script_vectors.json") as f:
+        vectors = json.load(f)
+    for vec, item, key_version, script_shape in (
+        (vectors[0], 0, 0x03, (b"\x30", 48, b"\xd2")),
+        (vectors[1], 0, 0x00, (b"\x20", 32, b"\xac")),
+        (vectors[2], 1, 0x00, (b"\x20", 32, b"\xad\x30")),
+    ):
+        tx = Transaction.parse(bytes.fromhex(vec["tx"]))
+        prevouts = [TransactionOutput.parse(bytes.fromhex(p)) for p in vec["prevouts"]]
+        witness = [bytes.fromhex(w) for w in vec["witness"]]
+        script, control_block = witness[-2:]
+        start, size, after = script_shape
+        assert control_block[0] == 0xC1 and script.startswith(start) and script[1 + size :].startswith(after)
+        key = script[1 : 1 + size]
+        msg = transaction.p2mr_sighash(
+            tx,
+            vec["index"],
+            [p.value for p in prevouts],
+            [p.script_pubkey for p in prevouts],
+            leaf_hash(0xC0, script),
+            key_version,
+            transaction.SIGHASH_DEFAULT,
+        )
+        sig = witness[item]
+        if key_version:
+            assert len(sig) == 5777
+            assert native.shrincs_verify(key, msg, sig, SHRINCS_CONTEXT[0xC0])
+            assert not native.shrincs_verify(key, msg, sig, b"")
         else:
-            assert native.p521_verify(key, msg, sig[:132])
+            assert len(sig) == 64 and secp256k1_verify(key, msg, sig)
+
+
+def test_leaves():
+    """The scripts, and a tree whose control blocks lead to the address's root."""
+    address = wallet().get(*RECEIVE_0)
+    S, P, X = address.shrincs_pubkey, address.p521_pubkey, address.secp256k1_pubkey
+    assert [leaf.script for leaf in address.leaves] == [
+        b"\x31\x01" + S + b"\xac",
+        b"\x4c\x73\x03" + S + P + b"\xac",
+        b"\x4c\x93\x07" + S + P + X + b"\xac",
+        b"\x42" + P + b"\xac",
+        b"\x4c\x62" + P + X + b"\xac",
+        b"\x30" + S + b"\xd2",
+        b"\x20" + X + b"\xad\x30" + S + b"\xd2",
+        b"\x20" + X + b"\xac",
+    ]
+    assert [leaf.version for leaf in address.leaves] == [0xC2] * 3 + [0xC4] * 2 + [0xC0] * 3
+    assert [leaf.signature_type for leaf in address.leaves] == ALL_TYPES
+    for leaf in address.leaves:
+        node = leaf.hash
+        path = leaf.control_block[1:]
+        assert leaf.control_block[0] == leaf.version | 1
+        for i in range(0, len(path), 32):
+            node = hashes.tagged_hash("TapBranch", min(node, path[i : i + 32]) + max(node, path[i : i + 32]))
+        assert address.script_pubkey.data == b"\x52\x20" + node
+    # A balanced tree: every leaf three levels down
+    assert [len(leaf.control_block) for leaf in address.leaves] == [97] * 8
+
+
+def test_signature_sizes():
+    """Fixed for each type, so the review can show them, and the fee rate, before signing."""
+    tx = P2MRTransaction(make_psbt(), wallet())
+    sizes = [tx.signature_size(t) for t in ALL_TYPES]
+    assert sizes == [5778, 5910, 5974, 132, 196, 5777, 5841, 64], sizes
+    assert [tx.schemes(t) for t in ALL_TYPES] == [
+        [SCHEME__SHRINCS],
+        [SCHEME__P521, SCHEME__SHRINCS],
+        [SCHEME__SECP256K1, SCHEME__P521, SCHEME__SHRINCS],
+        [SCHEME__P521],
+        [SCHEME__SECP256K1, SCHEME__P521],
+        [SCHEME__SHRINCS],
+        [SCHEME__SECP256K1, SCHEME__SHRINCS],
+        [SCHEME__SECP256K1],
+    ]
 
 
 def test_review():
@@ -145,7 +287,7 @@ def test_review():
     assert tx.fee == 1000
     assert tx.destinations == [(DESTINATION.address({"bech32": "tb"}), 40000)]
     assert tx.change == [(wallet().get(*CHANGE_0), 59000)]
-    assert tx.signature_types == [SIGNATURE_TYPE__SHRINCS, SIGNATURE_TYPE__P521]
+    assert tx.signature_types == ALL_TYPES
 
 
 def test_coordinator_with_one_address():
@@ -159,15 +301,19 @@ def test_coordinator_with_one_address():
 
 
 def test_offered_types():
-    assert P2MRTransaction(make_psbt(leaves=(0,)), wallet()).signature_types == [SIGNATURE_TYPE__SHRINCS]
-    assert P2MRTransaction(make_psbt(leaves=(1,)), wallet()).signature_types == [SIGNATURE_TYPE__P521]
+    for i, signature_type in enumerate(ALL_TYPES):
+        assert P2MRTransaction(make_psbt(leaves=(i,)), wallet()).signature_types == [signature_type]
+    assert P2MRTransaction(make_psbt(leaves=(3, 0)), wallet()).signature_types == [
+        SIGNATURE_TYPE__SHRINCS,
+        SIGNATURE_TYPE__P521,
+    ]
     raises(transaction.P2MRNoSignatureTypeError, P2MRTransaction, make_psbt(leaves=()), wallet())
     # A type has to be offered on every input
     psbt = make_psbt(amounts=(50000, 50000))
     leaf = wallet().get(*RECEIVE_0).leaves[0]
     del psbt.inputs[1].unknown[transaction.PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block]
     tx = P2MRTransaction(psbt, wallet())
-    assert tx.signature_types == [SIGNATURE_TYPE__P521]
+    assert tx.signature_types == ALL_TYPES[1:]
     raises(transaction.P2MRNoSignatureTypeError, tx.sign, SIGNATURE_TYPE__SHRINCS)
 
 
@@ -176,22 +322,32 @@ def finish(tx, signed, signature_type):
     final = Transaction.parse(tx.tx.serialize())
     for i, inp in enumerate(signed.inputs):
         address = tx.wallet.find(tx.psbt.inputs[i].witness_utxo.script_pubkey)
+        keys = {
+            SCHEME__SHRINCS: address.shrincs_pubkey,
+            SCHEME__P521: address.p521_pubkey,
+            SCHEME__SECP256K1: address.secp256k1_pubkey,
+        }
         leaf = address.leaf(signature_type)
-        assert list(inp.unknown) == [transaction.PSBT_SIGNATURE_PREFIX + leaf.key + leaf.hash]
-        sig = list(inp.unknown.values())[0]
-        assert len(sig) == transaction.WITNESS_SIGNATURE_SIZE[signature_type]
-        msg = tx.sighash(i, signature_type)
-        if signature_type == SIGNATURE_TYPE__SHRINCS:
-            assert sig[-1] == 1
-            assert native.shrincs_verify(address.shrincs_pubkey, msg, sig[:-1], b"")
-        else:
-            assert native.p521_verify(address.p521_pubkey, msg, sig)
-        final.vin[i].witness.items = [sig, leaf.script, leaf.control_block]
+        # One field for each witness item. MicroPython's dicts keep no order, so the
+        # fields can come in any.
+        fields = [transaction.PSBT_SIGNATURE_PREFIX + item.key + leaf.hash for item in leaf.items]
+        assert sorted(inp.unknown) == sorted(fields)
+        sigs = [inp.unknown[field] for field in fields]
+        for item, sig in zip(leaf.items, sigs):
+            assert len(sig) == item.size
+            rest = verify_parts(item.schemes, keys, tx.sighash(i, leaf, item), sig, item.shrincs_context)
+            assert rest == (bytes([item.hash_type]) if item.hash_type else b"")
+        if signature_type == SIGNATURE_TYPE__HASHCOVER_SHRINCS:
+            # The Delving design's SHRINCS leaf, with its own message and context, does not
+            # take HashCover's signature
+            other = address.leaf(SIGNATURE_TYPE__SHRINCS)
+            assert not native.shrincs_verify(address.shrincs_pubkey, tx.sighash(i, other, other.items[0]), sigs[0], b"")
+        final.vin[i].witness.items = sigs + [leaf.script, leaf.control_block]
     return final
 
 
 def test_sign():
-    for signature_type in (SIGNATURE_TYPE__SHRINCS, SIGNATURE_TYPE__P521):
+    for signature_type in ALL_TYPES:
         for amounts in ((100000,), (50000, 30000, 20000)):
             psbt = make_psbt(amounts=amounts, inputs=(RECEIVE_0, CHANGE_0, CHANGE_1), change_to=(BRANCH__CHANGE, 2))
             tx = P2MRTransaction(psbt, wallet())
@@ -199,9 +355,9 @@ def test_sign():
             assert signed.tx.txid() == tx.tx.txid()
             for inp in signed.inputs:
                 assert inp.witness_utxo is None
-            # Every input gets its own signature
-            sigs = [list(inp.unknown.values())[0] for inp in signed.inputs]
-            assert len(set(sigs)) == len(amounts)
+            # Every input gets its own signatures
+            sigs = [sig for inp in signed.inputs for sig in inp.unknown.values()]
+            assert len(set(sigs)) == len(sigs)
             final = finish(tx, signed, signature_type)
             # The size that the review screens use is exact
             weight = 3 * len(tx.tx.serialize()) + len(final.serialize())
@@ -209,9 +365,19 @@ def test_sign():
 
 
 def test_progress():
-    steps = []
-    P2MRTransaction(make_psbt(amounts=(50000, 50000)), wallet()).sign(SIGNATURE_TYPE__SHRINCS, steps.append)
-    assert steps == list(range(5, 1001, 5)), steps
+    """Each scheme in turn for every input, and SHRINCS's progress across all of them."""
+    shrincs = [(v, 1000) for v in range(5, 1001, 5)]
+    for signature_type, expected in (
+        (SIGNATURE_TYPE__SHRINCS, [(0, v) for v, _ in shrincs] + [(0, 1000)]),
+        (SIGNATURE_TYPE__SHRINCS_P521_SECP256K1, [(0, 1000), (1, 1000)] + [(2, v) for v, _ in shrincs] + [(2, 1000)]),
+        (SIGNATURE_TYPE__HASHCOVER_SHRINCS_SECP256K1, [(0, 1000)] + [(1, v) for v, _ in shrincs] + [(1, 1000)]),
+        (SIGNATURE_TYPE__P521, [(0, 1000)]),
+        (SIGNATURE_TYPE__P521_SECP256K1, [(0, 1000), (1, 1000)]),
+    ):
+        steps = []
+        tx = P2MRTransaction(make_psbt(amounts=(50000, 50000)), wallet())
+        tx.sign(signature_type, lambda step, permille: steps.append((step, permille)))
+        assert steps == expected, (signature_type, steps)
 
 
 def test_fee_rate():

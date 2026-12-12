@@ -18,7 +18,7 @@
 
   <section id="quick" hidden>
     <h2>Quick start</h2>
-    <p>This page makes a test key, gets test coins, and prepares a transaction. You scan the key and the transaction with the SeedSigner, and sign.</p>
+    <p>This page makes a test key, gets test coins, splits them into 10 coins, and prepares a first payment. You scan the key and the payment with the SeedSigner, and sign.</p>
     <button id="start-quick" class="main">Start</button>
   </section>
 
@@ -57,22 +57,29 @@
     <div class="row">
       <button id="refresh">Check balance</button>
       <button id="claim">Get test coins</button>
+      <button id="split">Split into 10 coins</button>
     </div>
     <p id="faucet-note" class="note" hidden>You can also ask on <a id="faucet" target="_blank" rel="noopener noreferrer">the faucet's own page</a>, then check the balance here.</p>
   </section>
 
   <section id="send" hidden>
-    <h2>Send</h2>
-    <label for="recipient">Recipient</label>
-    <div class="field">
-      <textarea id="recipient" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
-      <button id="new-address" aria-label="New random address" title="New random address">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6M20 3.5v5.1h-5.1"/></svg>
-      </button>
+    <h2 id="send-title">Send</h2>
+    <div id="split-fields" hidden>
+      <p>This splits every coin into 10 coins of random sizes at the receive address, so that a payment can spend one of them or several. Sign it like a payment.</p>
+      <button id="cancel-split">Make a payment instead</button>
     </div>
-    <p id="random-note" class="note">A random address. Nobody has its keys, so coins sent to it are lost.</p>
+    <div id="recipient-fields">
+      <label for="recipient">Recipient</label>
+      <div class="field">
+        <textarea id="recipient" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+        <button id="new-address" aria-label="New random address" title="New random address">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7L20 8.6M20 3.5v5.1h-5.1"/></svg>
+        </button>
+      </div>
+      <p id="random-note" class="note">A random address. Nobody has its keys, so coins sent to it are lost.</p>
+    </div>
     <div class="pair">
-      <div>
+      <div id="amount-field">
         <label for="sats">Amount (sats)</label>
         <input id="sats" type="number" inputmode="numeric" min="330" step="1">
       </div>
@@ -80,6 +87,11 @@
         <label for="fee-rate">Fee rate (sat/vB)</label>
         <input id="fee-rate" type="number" inputmode="decimal" autocomplete="off" min="0.1" max="1000" step="any">
       </div>
+    </div>
+    <div id="inputs-field">
+      <label for="inputs">Inputs</label>
+      <input id="inputs" type="number" inputmode="numeric" min="1" max="1" step="1" value="1">
+      <p id="inputs-note" class="note"></p>
     </div>
     <details id="add-message">
       <summary>Add a message (OP_RETURN)</summary>
@@ -90,9 +102,16 @@
       <summary>Advanced</summary>
       <fieldset>
         <legend>Signature</legend>
-        <label><input type="radio" name="signature" value="either" checked> <span><b>Choose on the SeedSigner</b> The fee is set for SHRINCS.</span></label>
-        <label><input type="radio" name="signature" value="shrincs"> <span><b>SHRINCS</b> Post-quantum. Large: about 1,600 vB with one input.</span></label>
-        <label><input type="radio" name="signature" value="p521"> <span><b>P-521</b> Elliptic curve. Small: about 200 vB with one input.</span></label>
+        <p class="note">Sizes are for one input.</p>
+        <label><input type="radio" name="signature" value="any" checked> <span><b>Choose on the SeedSigner</b> The fee is set for the largest, SHRINCS + P-521 + secp256k1.</span></label>
+        <label><input type="radio" name="signature" value="shrincs"> <span><b>SHRINCS</b> Post-quantum, in the Delving Bitcoin design. About 1,610 vB.</span></label>
+        <label><input type="radio" name="signature" value="shrincs_p521"> <span><b>SHRINCS + P-521</b> One hybrid key: P-521 signs, then SHRINCS signs that too. About 1,660 vB.</span></label>
+        <label><input type="radio" name="signature" value="shrincs_p521_secp256k1"> <span><b>SHRINCS + P-521 + secp256k1</b> One hybrid key of all three. About 1,680 vB.</span></label>
+        <label><input type="radio" name="signature" value="p521"> <span><b>P-521</b> Elliptic curve. About 200 vB.</span></label>
+        <label><input type="radio" name="signature" value="p521_secp256k1"> <span><b>P-521 + secp256k1</b> One hybrid key of two curves. About 230 vB.</span></label>
+        <label><input type="radio" name="signature" value="hashcover_shrincs"> <span><b>HashCover SHRINCS</b> The same SHRINCS key, through the competing HashCover proposal. About 1,610 vB.</span></label>
+        <label><input type="radio" name="signature" value="hashcover_shrincs_secp256k1"> <span><b>HashCover SHRINCS + secp256k1</b> A HashCover script that checks two separate signatures. About 1,630 vB.</span></label>
+        <label><input type="radio" name="signature" value="hashcover_secp256k1"> <span><b>HashCover secp256k1</b> Bitcoin's usual curve, in a HashCover leaf. About 180 vB.</span></label>
       </fieldset>
     </details>
     <button id="create" class="main">Create the transaction</button>

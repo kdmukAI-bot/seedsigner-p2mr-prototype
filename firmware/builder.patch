@@ -28,10 +28,10 @@ index e97fbad..102d1b9 100644
  
  target_link_libraries(usermod INTERFACE usermod_dm)
 diff --git a/bindings/modseedsigner_bindings.c b/bindings/modseedsigner_bindings.c
-index b3ddefd..ef52f6c 100644
+index b3ddefd..e0dad44 100644
 --- a/bindings/modseedsigner_bindings.c
 +++ b/bindings/modseedsigner_bindings.c
-@@ -362,6 +362,14 @@ static mp_obj_t mp_seedsigner_lvgl_loading_spinner_screen(size_t n_args, const m
+@@ -362,6 +362,23 @@ static mp_obj_t mp_seedsigner_lvgl_loading_spinner_screen(size_t n_args, const m
  }
  static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(seedsigner_lvgl_loading_spinner_screen_obj, 0, 1, mp_seedsigner_lvgl_loading_spinner_screen);
  
@@ -43,14 +43,24 @@ index b3ddefd..ef52f6c 100644
 +}
 +static MP_DEFINE_CONST_FUN_OBJ_1(seedsigner_lvgl_loading_spinner_set_progress_obj, mp_seedsigner_lvgl_loading_spinner_set_progress);
 +
++// loading_spinner_set_step(step: int) -> None. Move on the checklist of the live loading
++// screen: the rows before this step get a check mark. Does nothing unless one is showing
++// that was built with "steps".
++static mp_obj_t mp_seedsigner_lvgl_loading_spinner_set_step(mp_obj_t step_obj) {
++    dm_loading_spinner_set_step(mp_obj_get_int(step_obj));
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(seedsigner_lvgl_loading_spinner_set_step_obj, mp_seedsigner_lvgl_loading_spinner_set_step);
++
  static mp_obj_t mp_seedsigner_lvgl_qr_display_screen(size_t n_args, const mp_obj_t *args) {
      // Static or animated QR. A static QR is fully described by the cfg; an animated
      // QR is host-driven -- after this call Python pushes each frame via
-@@ -1044,6 +1052,7 @@ static const mp_rom_map_elem_t seedsigner_lvgl_module_globals_table[] = {
+@@ -1044,6 +1061,8 @@ static const mp_rom_map_elem_t seedsigner_lvgl_module_globals_table[] = {
      { MP_ROM_QSTR(MP_QSTR_seed_mnemonic_entry_screen), MP_ROM_PTR(&seedsigner_lvgl_seed_mnemonic_entry_screen_obj) },
      { MP_ROM_QSTR(MP_QSTR_seed_finalize_screen), MP_ROM_PTR(&seedsigner_lvgl_seed_finalize_screen_obj) },
      { MP_ROM_QSTR(MP_QSTR_loading_spinner_screen), MP_ROM_PTR(&seedsigner_lvgl_loading_spinner_screen_obj) },
 +    { MP_ROM_QSTR(MP_QSTR_loading_spinner_set_progress), MP_ROM_PTR(&seedsigner_lvgl_loading_spinner_set_progress_obj) },
++    { MP_ROM_QSTR(MP_QSTR_loading_spinner_set_step), MP_ROM_PTR(&seedsigner_lvgl_loading_spinner_set_step_obj) },
      { MP_ROM_QSTR(MP_QSTR_qr_display_screen), MP_ROM_PTR(&seedsigner_lvgl_qr_display_screen_obj) },
      { MP_ROM_QSTR(MP_QSTR_qr_display_set_frame), MP_ROM_PTR(&seedsigner_lvgl_qr_display_set_frame_obj) },
      { MP_ROM_QSTR(MP_QSTR_qr_display_is_tip_active), MP_ROM_PTR(&seedsigner_lvgl_qr_display_is_tip_active_obj) },
@@ -116,7 +126,7 @@ index b60dd47..38e287e 100644
  +# NOTE: do NOT set EXCLUDE_COMPONENTS here. It is only honored at project
  +# level before project.cmake is included — the network-strip exclusion lives
 diff --git a/ports/esp32/display_manager/display_manager.cpp b/ports/esp32/display_manager/display_manager.cpp
-index a446d92..e26c869 100644
+index a446d92..3b0f158 100644
 --- a/ports/esp32/display_manager/display_manager.cpp
 +++ b/ports/esp32/display_manager/display_manager.cpp
 @@ -5,6 +5,7 @@
@@ -127,18 +137,24 @@ index a446d92..e26c869 100644
  #include <exception>
  #include <string>
  
-@@ -126,6 +127,20 @@ static lv_display_t *lvgl_disp = NULL;
+@@ -126,6 +127,26 @@ static lv_display_t *lvgl_disp = NULL;
  static lv_indev_t *lvgl_touch_indev = NULL;
  static bool initialized = false;
  
 +/* The percentage dm_loading_spinner_set_progress last posted, or -1 once applied. */
 +static std::atomic<int> s_spinner_progress{-1};
++/* The checklist step dm_loading_spinner_set_step last posted, or -1 once applied. */
++static std::atomic<int> s_spinner_step{-1};
 +
-+/* Runs on the LVGL task, under its lock, once a frame: puts the posted percentage on the
-+ * live loading screen. */
++/* Runs on the LVGL task, under its lock, once a frame: puts the posted step and percentage
++ * on the live loading screen. */
 +static void spinner_progress_timer_cb(lv_timer_t *timer)
 +{
 +    (void)timer;
++    int step = s_spinner_step.exchange(-1);
++    if (step >= 0) {
++        loading_spinner_set_step(step);
++    }
 +    int percent = s_spinner_progress.exchange(-1);
 +    if (percent >= 0) {
 +        loading_spinner_set_progress(percent);
@@ -148,7 +164,7 @@ index a446d92..e26c869 100644
  extern "C" void init(void)
  {
      if (initialized) return;
-@@ -155,6 +170,15 @@ extern "C" void init(void)
+@@ -155,6 +176,15 @@ extern "C" void init(void)
       * task's lv_timer_handler() and owns the screensaver on its own. */
      overlay_manager_init();
  
@@ -164,16 +180,17 @@ index a446d92..e26c869 100644
      initialized = true;
  }
  
-@@ -203,6 +227,8 @@ extern "C" const char *run_screen(display_manager_ui_callback_t cb, void *ctx)
+@@ -203,6 +233,9 @@ extern "C" const char *run_screen(display_manager_ui_callback_t cb, void *ctx)
      if (!lvgl_port_lock(0)) {
          return "display lock unavailable";
      }
-+    /* A percentage posted for the screen this one replaces is not for this one. */
++    /* A step or percentage posted for the screen this one replaces is not for this one. */
 +    s_spinner_progress.store(-1);
++    s_spinner_step.store(-1);
  
      const char *err = NULL;
      try {
-@@ -322,6 +348,15 @@ extern "C" void dm_qr_display_set_frame(const void *data, size_t len)
+@@ -322,6 +355,22 @@ extern "C" void dm_qr_display_set_frame(const void *data, size_t len)
      lvgl_port_unlock();
  }
  
@@ -186,20 +203,30 @@ index a446d92..e26c869 100644
 +    s_spinner_progress.store(percent < 0 ? 0 : percent);
 +}
 +
++/* Move on the checklist of a live loading_spinner_screen built with "steps". Only posts the
++ * step, as dm_loading_spinner_set_progress does. */
++extern "C" void dm_loading_spinner_set_step(int step)
++{
++    s_spinner_step.store(step < 0 ? 0 : step);
++}
++
  /* Set the screensaver idle timeout (ms; 0 disables). Called from Python on the
   * MicroPython task, concurrent with the esp_lvgl_port task — and a 0 here can
   * dismiss an active saver (loads/deletes screens), so take the LVGL-port lock,
 diff --git a/ports/esp32/display_manager/display_manager.h b/ports/esp32/display_manager/display_manager.h
-index 0496091..a5cd59e 100644
+index 0496091..8feaa95 100644
 --- a/ports/esp32/display_manager/display_manager.h
 +++ b/ports/esp32/display_manager/display_manager.h
-@@ -20,6 +20,10 @@ const char *run_screen(display_manager_ui_callback_t cb, void *ctx);
+@@ -20,6 +20,13 @@ const char *run_screen(display_manager_ui_callback_t cb, void *ctx);
   * lock (the live-push equivalent of run_screen; see the definition). */
  void dm_qr_display_set_frame(const void *data, size_t len);
  
 +/* Advance the progress bar of a live loading_spinner_screen. Returns without waiting for
 + * the lock: the LVGL task puts the latest percentage on the screen once a frame. */
 +void dm_loading_spinner_set_progress(int percent);
++/* Move on the checklist of a live loading_spinner_screen built with "steps". Returns without
++ * waiting, as dm_loading_spinner_set_progress does. */
++void dm_loading_spinner_set_step(int step);
 +
  /* Switch the active i18n locale via the shared loader, wrapped in the LVGL-port
   * lock. `provider` acquires each pack file's bytes — on MicroPython the binding
@@ -217,10 +244,10 @@ index 6c20aaf..651c2a6 100755
  MICROPY_CMAKE_ARGS="$MICROPY_CMAKE_ARGS -DSEEDSIGNER_LVGL_SCREENS_DIR=$SCREENS_DIR"
  
 diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
-index 332b389..7f3d9d7 100644
+index 332b389..ff394e9 100644
 --- a/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
 +++ b/deps/seedsigner-lvgl-screens/components/seedsigner/screens/loading_spinner_screen.cpp
-@@ -36,9 +36,17 @@
+@@ -36,9 +36,24 @@
  //   text  (string, optional)   localized short status line shown above the
  //          spinner, supplied by the host view layer (e.g. "Loading...");
  //          omitted or empty -> no label.
@@ -232,6 +259,13 @@ index 332b389..7f3d9d7 100644
 +//   animate  (bool, optional, default true)  false leaves the comet out without showing a
 +//          progress bar: a still screen for a task too short to need either. Drawing the
 +//          comet would slow it down by more than the comet could show.
++//   steps  (array of strings, optional)  a checklist in place of the logo, one row for each
++//          stage of the task, in order: the schemes of a hybrid signature, say. Rows before
++//          the current step have a check mark, the current step's row is lit, and the rows
++//          after it are dim. The host moves it on through loading_spinner_set_step(), and a
++//          progress bar, if any, is for the stage that takes the longest. It has no comet.
++//   step  (int, optional, default 0)  the current step, as loading_spinner_set_step() sets
++//          it; one past the last row checks them all.
  
  #include "screen_scaffold.h"  // parse_optional_screen_json_ctx, load_screen_and_cleanup_previous
 -#include "seedsigner.h"       // loading_spinner_screen decl
@@ -239,7 +273,15 @@ index 332b389..7f3d9d7 100644
  #include "gui_constants.h"    // btc_logo_for_active_profile, COMPONENT_PADDING, TOP_NAV_TITLE_FONT, BACKGROUND_COLOR, BITCOIN_ORANGE, BODY_FONT_COLOR
  
  #include "lvgl.h"             // lv_arc / lv_image / lv_label / lv_timer + per-object style setters
-@@ -67,6 +75,32 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
+@@ -46,6 +61,7 @@
+ #include <nlohmann/json.hpp>  // json (optional cfg read)
+ 
+ #include <string>             // std::string
++#include <vector>             // std::vector
+ 
+ using json = nlohmann::json;
+ 
+@@ -67,6 +83,64 @@ static const int32_t  LOADING_SPINNER_SPIN_MAX_STEP_MDEG = 60000;  // clamp: at
  
  namespace {
  
@@ -254,6 +296,38 @@ index 332b389..7f3d9d7 100644
 +    if (g_loading_spinner_fill != lv_event_get_target_obj(e)) return;
 +    g_loading_spinner_fill    = nullptr;
 +    g_loading_spinner_percent = nullptr;
++}
++
++// The live screen's checklist, or empty: what loading_spinner_set_step() changes. Each row
++// is a check mark and the step's name. The widget tree owns them.
++struct loading_spinner_step_row_t {
++    lv_obj_t *check;
++    lv_obj_t *name;
++};
++std::vector<loading_spinner_step_row_t> g_loading_spinner_steps;
++lv_obj_t *g_loading_spinner_list = nullptr;
++
++// LV_EVENT_DELETE on the checklist: forget its rows, unless a newer loading screen has
++// already registered its own.
++void loading_spinner_list_cleanup_cb(lv_event_t *e) {
++    if (g_loading_spinner_list != lv_event_get_target_obj(e)) return;
++    g_loading_spinner_list = nullptr;
++    g_loading_spinner_steps.clear();
++}
++
++// A box that only lays out what it holds: no background, border, padding, or scrolling.
++lv_obj_t *loading_spinner_make_box(lv_obj_t *parent, lv_flex_flow_t flow, int32_t gap) {
++    lv_obj_t *box = lv_obj_create(parent);
++    lv_obj_set_size(box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++    lv_obj_remove_flag(box, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, LV_PART_MAIN);
++    lv_obj_set_style_border_width(box, 0, LV_PART_MAIN);
++    lv_obj_set_style_pad_all(box, 0, LV_PART_MAIN);
++    lv_obj_set_flex_flow(box, flow);
++    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
++    lv_obj_set_style_pad_row(box, gap, LV_PART_MAIN);
++    lv_obj_set_style_pad_column(box, gap, LV_PART_MAIN);
++    return box;
 +}
 +
 +// One piece of the progress bar: the track, or the fill inside it.
@@ -272,10 +346,23 @@ index 332b389..7f3d9d7 100644
  // Spin-driver context — allocated with `new` in the entry point and released with
  // `delete` in loading_spinner_cleanup_cb (the timer is deleted there too: an
  // lv_timer is not auto-freed with its objects).
-@@ -138,6 +172,16 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
+@@ -138,6 +212,29 @@ lv_obj_t *loading_spinner_make_comet_arc(lv_obj_t *parent, int32_t diameter, int
  }  // namespace
  
  
++// Not self-locking, like the rest of this library: the host calls it on the UI thread or
++// under its LVGL lock.
++extern "C" void loading_spinner_set_step(int step) {
++    for (size_t i = 0; i < g_loading_spinner_steps.size(); i++) {
++        const loading_spinner_step_row_t &row = g_loading_spinner_steps[i];
++        const bool done = (int)i < step;
++        lv_label_set_text(row.check, done ? SeedSignerIconConstants::CHECK : "");
++        const uint32_t color = (int)i <= step ? (uint32_t)BODY_FONT_COLOR : (uint32_t)LABEL_FONT_COLOR;
++        lv_obj_set_style_text_color(row.name, lv_color_hex(color), LV_PART_MAIN);
++    }
++}
++
++
 +// Not self-locking, like the rest of this library: the host calls it on the UI thread or
 +// under its LVGL lock.
 +extern "C" void loading_spinner_set_progress(int percent) {
@@ -289,18 +376,59 @@ index 332b389..7f3d9d7 100644
  void loading_spinner_screen(void *ctx_json) {
      // --- Config ---
  
-@@ -159,6 +203,10 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -159,13 +256,46 @@ void loading_spinner_screen(void *ctx_json) {
      lv_obj_remove_flag(screen_root, LV_OBJ_FLAG_SCROLLABLE);
  
      const int32_t screen_height = lv_display_get_vertical_resolution(NULL);
+-
+-    // 2. Centered Bitcoin logo (baked asset, one per profile — orange disc + white ₿).
 +    const bool has_progress = cfg.contains("progress") && cfg["progress"].is_number_integer();
 +    const bool still        = cfg.contains("animate") && cfg["animate"].is_boolean() &&
 +                              !cfg["animate"].get<bool>();
-+    const bool has_comet    = !has_progress && !still;
- 
-     // 2. Centered Bitcoin logo (baked asset, one per profile — orange disc + white ₿).
++    const bool has_steps    = cfg.contains("steps") && cfg["steps"].is_array() && !cfg["steps"].empty();
++    const bool has_comet    = !has_progress && !still && !has_steps;
++
++    // 2. Centered Bitcoin logo (baked asset, one per profile — orange disc + white ₿), or
++    //    the checklist in its place. The text and the progress bar keep their places.
      const lv_image_dsc_t *logo = btc_logo_for_active_profile();
-@@ -180,10 +228,14 @@ void loading_spinner_screen(void *ctx_json) {
+     const int32_t logo_size = (int32_t)logo->header.w;   // square
+-    lv_obj_t *logo_image = lv_image_create(screen_root);
+-    lv_image_set_src(logo_image, logo);
+-    lv_obj_center(logo_image);
++    if (has_steps) {
++        // A centered block whose rows start at the same left edge
++        lv_obj_t *list = loading_spinner_make_box(screen_root, LV_FLEX_FLOW_COLUMN, COMPONENT_PADDING);
++        lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
++        lv_point_t check_size = {0, 0};
++        lv_text_get_size(&check_size, SeedSignerIconConstants::CHECK, &ICON_FONT__SEEDSIGNER, 0, 0,
++                         LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++        g_loading_spinner_steps.clear();
++        for (const json &step : cfg["steps"]) {
++            lv_obj_t *row = loading_spinner_make_box(list, LV_FLEX_FLOW_ROW, COMPONENT_PADDING);
++            // As wide as the check mark when it has none, so that the names line up
++            lv_obj_t *check = lv_label_create(row);
++            lv_obj_set_width(check, check_size.x);
++            lv_obj_set_style_text_font(check, &ICON_FONT__SEEDSIGNER, LV_PART_MAIN);
++            lv_obj_set_style_text_color(check, lv_color_hex(GREEN_INDICATOR_COLOR), LV_PART_MAIN);
++            lv_obj_t *name = lv_label_create(row);
++            lv_label_set_text(name, step.is_string() ? step.get<std::string>().c_str() : "");
++            lv_obj_set_style_text_font(name, &BUTTON_FONT, LV_PART_MAIN);
++            g_loading_spinner_steps.push_back({check, name});
++        }
++        lv_obj_center(list);
++        g_loading_spinner_list = list;
++        lv_obj_add_event_cb(list, loading_spinner_list_cleanup_cb, LV_EVENT_DELETE, nullptr);
++        const bool has_step = cfg.contains("step") && cfg["step"].is_number_integer();
++        loading_spinner_set_step(has_step ? cfg["step"].get<int>() : 0);
++    } else {
++        lv_obj_t *logo_image = lv_image_create(screen_root);
++        lv_image_set_src(logo_image, logo);
++        lv_obj_center(logo_image);
++    }
+ 
+     // 3. Orbit geometry (ports LoadingScreenThread): the comet rides a ring one
+     //    orbit_gap outside the logo, drawn COMPONENT_PADDING thick — matching Python's
+@@ -180,10 +310,14 @@ void loading_spinner_screen(void *ctx_json) {
      //    Trailing (dim) arc first so the bright head draws on top, then the bright head.
      //    The dim segment sits immediately BEHIND the bright one so the pair reads as a
      //    single comet (bright head [0,45], dim tail [-45,0]); a shared rotation spins them.
@@ -319,7 +447,17 @@ index 332b389..7f3d9d7 100644
  
      // 4. Optional status text, centered above the spinner (Python positions it in the
      //    band between the screen top and the top of the orbit).
-@@ -202,6 +254,35 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -195,6 +329,9 @@ void loading_spinner_screen(void *ctx_json) {
+             lv_obj_set_style_text_font(label, &TOP_NAV_TITLE_FONT, LV_PART_MAIN);
+             lv_obj_set_style_text_color(label, lv_color_hex(BODY_FONT_COLOR), LV_PART_MAIN);
+             lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
++            // Text too long for one line wraps rather than running off both sides
++            lv_obj_set_width(label, lv_display_get_horizontal_resolution(NULL) - 2 * EDGE_PADDING);
++            lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_WRAP);
+             // Python: screen_y = (canvas_h - orbit_bottom) / 2, i.e. centered in the
+             // gap above the orbit. orbit_bottom = (canvas_h + logo)/2 + orbit_gap.
+             const int32_t orbit_bottom = (screen_height + logo_size) / 2 + orbit_gap;
+@@ -202,6 +339,35 @@ void loading_spinner_screen(void *ctx_json) {
          }
      }
  
@@ -355,7 +493,7 @@ index 332b389..7f3d9d7 100644
      // --- Animation setup ---
  
      // Self-driven spin (see loading_spinner_spin_timer_cb): a clamped wall-clock
-@@ -211,9 +292,11 @@ void loading_spinner_screen(void *ctx_json) {
+@@ -211,9 +377,11 @@ void loading_spinner_screen(void *ctx_json) {
      // dim tail); the GIF path advances 70 ms/frame, each unclamped (< 60° step), for a
      // seamless 7-frame loop. The DELETE callback on the root tears the timer + ctx down
      // when the host's next screen replaces this one.
@@ -371,16 +509,48 @@ index 332b389..7f3d9d7 100644
      // Screensaver policy: the spinner shows while a long host task runs with zero input, so
      // the saver must never cover it — default_allow=false. The flag suppresses the saver
 diff --git a/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h b/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
-index 36a5f50..d8482db 100644
+index 36a5f50..6194a59 100644
 --- a/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
 +++ b/deps/seedsigner-lvgl-screens/components/seedsigner/seedsigner.h
-@@ -91,6 +91,9 @@ void seed_export_xpub_details_screen(void *ctx_json);
+@@ -91,6 +91,12 @@ void seed_export_xpub_details_screen(void *ctx_json);
  void seed_review_passphrase_screen(void *ctx_json);
  void seed_words_screen(void *ctx_json);
  void loading_spinner_screen(void *ctx_json);
 +// Advance the progress bar and percentage on a live loading_spinner_screen (0 to 100), in
 +// place. Does nothing unless such a screen is active and was built with one.
 +void loading_spinner_set_progress(int percent);
++// Move on the checklist of a live loading_spinner_screen built with "steps": the rows before
++// this step get a check mark. Does nothing unless such a screen is active.
++void loading_spinner_set_step(int step);
  void qr_display_screen(void *ctx_json);
  // Zoomed, pannable SeedQR transcription view (parity with Python
  // SeedTranscribeSeedQRZoomedInScreen). Renders the QR oversized (fat round modules),
+diff --git a/deps/seedsigner-lvgl-screens/tools/scenarios/scenarios.json b/deps/seedsigner-lvgl-screens/tools/scenarios/scenarios.json
+index b1af472..083b40a 100644
+--- a/deps/seedsigner-lvgl-screens/tools/scenarios/scenarios.json
++++ b/deps/seedsigner-lvgl-screens/tools/scenarios/scenarios.json
+@@ -957,6 +957,24 @@
+         "context": {
+           "text": ""
+         }
++      },
++      {
++        "name": "checklist_shrincs",
++        "context": {
++          "text": "Signing...",
++          "steps": ["secp256k1", "P-521", "SHRINCS"],
++          "step": 2,
++          "progress": 40
++        }
++      },
++      {
++        "name": "checklist_done",
++        "context": {
++          "text": "Signing...",
++          "steps": ["secp256k1", "P-521"],
++          "step": 2,
++          "animate": false
++        }
+       }
+     ]
+   },

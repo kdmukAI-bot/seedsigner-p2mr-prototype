@@ -4,10 +4,11 @@ proposed SeedSigner screens (see docs/ux-proposal.md), and runs on MicroPython o
 
     signer.py MNEMONIC_FILE address
     signer.py MNEMONIC_FILE export
-    signer.py MNEMONIC_FILE sign UNSIGNED_PSBT SIGNED_PSBT [p521 | shrincs]
+    signer.py MNEMONIC_FILE sign UNSIGNED_PSBT SIGNED_PSBT [TYPE]
 
-The last argument answers the signature type question. It is needed only when the psbt
-offers both types.
+The last argument answers the signature type question, with one of p2mr/wallet.py's
+SIGNATURE_TYPES (such as shrincs_p521). It is needed only when the psbt offers more than
+one type.
 """
 import os
 import sys
@@ -16,20 +17,19 @@ from embit import bip39
 from embit.psbt import PSBT
 
 from p2mr.transaction import P2MRError, P2MRTransaction
-from p2mr.wallet import (
-    BRANCH__CHANGE,
-    BRANCH__RECEIVE,
-    SIGNATURE_TYPE__P521,
-    SIGNATURE_TYPE__SHRINCS,
-    P2MRWallet,
-)
+from p2mr.wallet import BRANCH__CHANGE, BRANCH__RECEIVE, SCHEME__SHRINCS, SIGNATURE_TYPE_NAMES, P2MRWallet
 
 NETWORK = os.getenv("P2MR_NETWORK") or "signet"
-NAMES = {SIGNATURE_TYPE__P521: "P-521", SIGNATURE_TYPE__SHRINCS: "SHRINCS"}
+NAMES = SIGNATURE_TYPE_NAMES
 
 
 def describe(tx, signature_type):
-    text = "%s: %d vB, %.2f sat/vB" % (NAMES[signature_type], tx.vsize(signature_type), tx.fee_rate(signature_type))
+    text = "%s: %d-byte signature, %d vB, %.2f sat/vB" % (
+        NAMES[signature_type],
+        tx.signature_size(signature_type),
+        tx.vsize(signature_type),
+        tx.fee_rate(signature_type),
+    )
     if tx.is_fee_too_low(signature_type):
         text += " (FEE TOO LOW: nodes will not relay this)"
     return text
@@ -59,21 +59,26 @@ def sign(wallet, unsigned_path, signed_path, choice):
             print("The transaction offers only " + NAMES[signature_type])
             return 1
     else:
+        # As on the device: the choice first, then the size and fee rate of the one chosen
         print("Sign with")
         for option in tx.signature_types:
-            print("  " + describe(tx, option))
+            print("  %s (%s)" % (NAMES[option], option))
         if choice not in tx.signature_types:
             print("Choose one")
             return 1
         signature_type = choice
     print("Signing     " + describe(tx, signature_type))
 
+    # As on the device: a checklist of the schemes, weakest first, and SHRINCS's progress
+    schemes = tx.schemes(signature_type)
     shown = [0]
 
-    def show_progress(permille):
-        if permille // 100 > shown[0]:
+    def show_progress(step, permille):
+        if schemes[step] == SCHEME__SHRINCS and permille // 100 > shown[0]:
             shown[0] = permille // 100
-            print("  %d%%" % (10 * shown[0]))
+            print("  %s %d%%" % (schemes[step], 10 * shown[0]))
+        elif schemes[step] != SCHEME__SHRINCS and permille == 1000:
+            print("  %s done" % schemes[step])
 
     psbt = tx.sign(signature_type, show_progress)
     data = psbt.serialize()

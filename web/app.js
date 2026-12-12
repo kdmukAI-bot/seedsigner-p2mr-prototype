@@ -9,7 +9,19 @@ import { NETWORK, FAUCET } from './config.js';
 const $ = (id) => document.getElementById(id);
 const show = (id, visible = true) => { $(id).hidden = !visible; };
 const sats = (n) => `${n.toLocaleString('en-US')} sats`;
-const NAMES = { shrincs: 'SHRINCS', p521: 'P-521' };
+// As the SeedSigner names them (p2mr/wallet.py)
+const NAMES = {
+  shrincs: 'SHRINCS',
+  shrincs_p521: 'SHRINCS + P-521',
+  shrincs_p521_secp256k1: 'SHRINCS + P-521 + secp256k1',
+  p521: 'P-521',
+  p521_secp256k1: 'P-521 + secp256k1',
+  hashcover_shrincs: 'HashCover SHRINCS',
+  hashcover_shrincs_secp256k1: 'HashCover SHRINCS + secp256k1',
+  hashcover_secp256k1: 'HashCover secp256k1',
+};
+// How many coins a split makes
+const SPLIT_COINS = 10;
 const FRAMES_PER_SECOND = 5;
 const QUIET_ZONE = 4;
 // Small enough for a few dozen payments from one faucet claim
@@ -22,6 +34,7 @@ let madeUpSats = null;    // and amount
 let suggestedRate = null; // the last fee rate from the explorer
 let unsigned = null;      // the psbt on display
 let payment = null;       // what the page asked for when it was made
+let splitting = false;    // whether the form makes a split rather than a payment
 let final = null;         // the signed transaction
 let animation = null;
 let typing = null;        // the timer that waits for a pause in changing the form
@@ -123,6 +136,7 @@ async function loadWallet(text) {
 async function refresh() {
   const status = await wallet.refresh();
   $('balance').textContent = sats(status.sats);
+  describeInputs(status.coins);
   $('pending').textContent = `${sats(status.pending)} of that is waiting for a block.`;
   show('pending', status.pending > 0);
   show('incomplete', !status.isComplete);
@@ -139,7 +153,18 @@ onClick('scan-wallet', null, async () => {
 });
 onClick('load-wallet', 'Loading...', () => loadWallet($('wallet-text').value));
 onClick('refresh', 'Checking...', refresh);
-onClick('claim', 'Asking the faucet...', getCoins);
+onClick('claim', 'Asking the faucet...', async () => {
+  await getCoins();
+  // A test key's first deposit gets split right away, so that payments can spend several
+  // coins. A SeedSigner's wallet keeps its coins as they came: its next transaction is the
+  // visitor's choice, and a payment spends at most as many coins as it has.
+  if (wallet.key && wallet.coins === 1) await splitHere();
+});
+onClick('split', 'Splitting...', () => (wallet.key ? splitHere() : startSplit()));
+onClick('cancel-split', null, async () => {
+  stopSigning();
+  setSplitting(false);
+});
 onClick('make-key', 'Making a key...', async () => showWallet(null, await newKey()));
 onClick('start-over', null, async () => {
   forget();
@@ -182,10 +207,12 @@ async function newTransaction(txid, attempts = 10) {
 onClick('start-quick', 'Making a key...', async () => {
   const made = await newKey();
   await showWallet(await Wallet.open(made.wallet, made), made);
-  document.querySelector('input[value=either]').checked = true;
+  document.querySelector('input[value=any]').checked = true;
   show('create', false);
   try {
     await getCoins();
+    // Not worth stopping for: a payment can still spend the one coin
+    await splitHere().catch(showError);
     await showTransaction();
   } catch (error) {
     show('create');
@@ -194,6 +221,52 @@ onClick('start-quick', 'Making a key...', async () => {
 });
 
 /* ---------- Send ---------- */
+
+/* The form makes either a payment or a split, which has no recipient, amount, or message. */
+function setSplitting(isSplitting) {
+  splitting = isSplitting;
+  $('send-title').textContent = splitting ? `Split into ${SPLIT_COINS} coins` : 'Send';
+  show('split-fields', splitting);
+  for (const id of ['recipient-fields', 'amount-field', 'inputs-field', 'add-message']) show(id, !splitting);
+}
+
+/* A test key's wallet splits its coins on this page, without the SeedSigner: the page made the
+ * key, so it can sign. It signs with HashCover secp256k1, the smallest signature, and leaves
+ * every payment to the SeedSigner.
+ */
+async function splitHere() {
+  stopSigning();
+  $('pending').textContent = `Splitting the coins into ${SPLIT_COINS}...`;
+  show('pending');
+  try {
+    await updateFeeRate();
+    const { psbt } = await wallet.split({
+      count: SPLIT_COINS, feeRate: $('fee-rate').valueAsNumber, signature: 'hashcover_secp256k1',
+    });
+    await wallet.broadcast(await wallet.finalize(psbt, await wallet.signWithTestKey(psbt)));
+  } catch (error) {
+    throw new Error(`The page could not split the coins: ${error.message}`);
+  } finally {
+    await refresh();
+  }
+}
+
+async function startSplit() {
+  stopSigning();
+  setSplitting(true);
+  await updateFeeRate();
+  await showTransaction();
+  $('sign').scrollIntoView({ behavior: 'smooth' });
+}
+
+/* A payment spends 1 coin by default, the largest, and up to all of them. */
+function describeInputs(coins) {
+  const field = $('inputs');
+  field.max = Math.max(coins, 1);
+  if (field.valueAsNumber > coins) field.value = Math.max(coins, 1);
+  $('inputs-note').textContent = coins === 1 ? 'This wallet has 1 coin.'
+    : `The largest coins first. This wallet has ${coins} coins.`;
+}
 
 const recipient = () => $('recipient').value.replace(/\s/g, '');
 
@@ -265,8 +338,10 @@ $('message').addEventListener('input', () => {
 });
 
 const readForm = () => ({
+  kind: splitting ? 'split' : 'payment',
   address: recipient(),
   sats: $('sats').valueAsNumber,
+  inputs: $('inputs').valueAsNumber,
   feeRate: $('fee-rate').valueAsNumber,
   signature: document.querySelector('input[name=signature]:checked').value,
   message: readMessage(),
@@ -306,7 +381,8 @@ onClick('create', 'Creating...', async () => {
 async function showTransaction() {
   if (!wallet.isCurrent) await refresh();
   const wanted = readForm();
-  const { psbt, fee, change } = await wallet.create(wanted);
+  const { psbt, fee, change } = splitting ? await wallet.split({ ...wanted, count: SPLIT_COINS })
+    : await wallet.create(wanted);
   if (JSON.stringify(readForm()) !== JSON.stringify(wanted)) return showTransaction();
   unsigned = psbt;
   payment = { ...wanted, change };
@@ -319,9 +395,11 @@ async function showTransaction() {
 /* Puts a payment from before the page was reloaded back in the form and on display. */
 async function resumePayment(saved) {
   ({ psbt: unsigned, payment, madeUp, madeUpSats, suggestedRate } = saved);
+  setSplitting(payment.kind === 'split');
   $('recipient').value = payment.address;
   describeRecipient();
   $('sats').value = payment.sats;
+  $('inputs').value = payment.inputs;
   $('fee-rate').value = payment.feeRate;
   document.querySelector(`input[value=${payment.signature}]`).checked = true;
   $('message').value = payment.message;
@@ -421,12 +499,17 @@ onClick('scan-signed', null, async () => {
     href: explorer.transactionPage(final.txid), textContent: final.txid, target: '_blank', rel: 'noopener noreferrer',
   });
   const rows = {
-    Recipient: payment.address,
-    Amount: sats(payment.sats),
-    ...(payment.message && { Message: payment.message }),
-    Change: payment.change.sats ? `${sats(payment.change.sats)} to change address #${payment.change.index}` : 'None',
+    ...(splitting ? {
+      Coins: `${SPLIT_COINS} at the receive address`,
+    } : {
+      Recipient: payment.address,
+      Amount: sats(payment.sats),
+      ...(payment.message && { Message: payment.message }),
+      Change: payment.change.sats ? `${sats(payment.change.sats)} to change address #${payment.change.index}` : 'None',
+    }),
     Fee: `${sats(final.fee)} (${(final.fee / final.vsize).toFixed(2)} sat/vB)`,
     Size: `${final.vsize.toLocaleString('en-US')} vB`,
+    Inputs: final.signatures.length,
     Signature: [...new Set(final.signatures)].map((name) => NAMES[name]).join(' and '),
     Transaction: link,
   };
@@ -449,6 +532,7 @@ onClick('broadcast', 'Sending...', async () => {
   const { txid } = final;
   await wallet.broadcast(final);
   forgetPayment();
+  setSplitting(false);
   if (recipient() === madeUp) newRecipient();
   if ($('sats').valueAsNumber === madeUpSats) newAmount();
   if (readMessage() === payment.message) clearMessage();

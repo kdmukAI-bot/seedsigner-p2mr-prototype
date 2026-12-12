@@ -3,7 +3,7 @@
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake \
     pkgconf python3 libevent-dev libboost-dev git ca-certificates
-ARG COMMIT=d8b78453361927175ce9c3c4465bd9294659f26a
+ARG COMMIT=52785a92f5cbfa7af4be66354b151d7717b0b38f
 RUN git init -q /src && cd /src && \
     git fetch -q --depth 1 https://github.com/shrincsnet/bitcoin-dev.git "$COMMIT" && \
     git checkout -q FETCH_HEAD

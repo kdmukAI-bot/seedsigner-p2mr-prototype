@@ -68,7 +68,7 @@ static void on_progress(uint16_t permille, void *userdata) {
 }
 
 /*
- * shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None), with
+ * shrincs_sign(seckey, msg, opt_rand=None, progress=None, top_leaves=None, ctx=b""), with
  * positional arguments only.
  */
 static mp_obj_t mod_shrincs_sign(size_t n_args, const mp_obj_t *args) {
@@ -85,18 +85,22 @@ static mp_obj_t mod_shrincs_sign(size_t n_args, const mp_obj_t *args) {
     if (n_args > 4 && args[4] != mp_const_none) {
         top_leaves = get_exact(args[4], P2MR_SHRINCS_TOP_LEAVES_SIZE);
     }
+    mp_buffer_info_t ctx = {0};
+    if (n_args > 5) {
+        mp_get_buffer_raise(args[5], &ctx, MP_BUFFER_READ);
+    }
 
     vstr_t sig;
     vstr_init_len(&sig, P2MR_SHRINCS_SIG_SIZE);
-    int code = p2mr_shrincs_sign(seckey, msg.buf, msg.len, opt_rand, top_leaves, callback, &progress,
-                                 (uint8_t *)sig.buf);
+    int code = p2mr_shrincs_sign(seckey, msg.buf, msg.len, ctx.buf, ctx.len, opt_rand, top_leaves,
+                                 callback, &progress, (uint8_t *)sig.buf);
     if (progress.exception != MP_OBJ_NULL) {
         nlr_raise(progress.exception);
     }
     check_result(code);
     return mp_obj_new_bytes_from_vstr(&sig);
 }
-static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mod_shrincs_sign_obj, 2, 5, mod_shrincs_sign);
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mod_shrincs_sign_obj, 2, 6, mod_shrincs_sign);
 
 /* shrincs_verify(pubkey, msg, sig, ctx=b"") */
 static mp_obj_t mod_shrincs_verify(size_t n_args, const mp_obj_t *args) {
