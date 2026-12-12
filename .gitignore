@@ -4,7 +4,7 @@ build/
 var/
 __pycache__/
 
-# Made by scripts/fetch_deps.sh from the builder's copy of the app and firmware/app.patch
+# The app's p2mr-prototype branch, which scripts/make_app.sh clones
 /app/
 
 # Built from coordinator/ by docker/page.Dockerfile

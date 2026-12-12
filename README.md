@@ -27,8 +27,8 @@ It runs in three places:
 |---|---|
 | `native/` | The signer in plain C, its MicroPython module (`mpy/`), and the ESP-IDF component |
 | `p2mr/` | Wallet, transaction review, and signing, in Python for MicroPython and CPython |
-| `firmware/` | What changes in the SeedSigner app (`app.patch`), in seedsigner-micropython-builder (`builder.patch`), and in seedsigner-raspi-lvgl (`raspi-lvgl.patch`) |
-| `app/` | The app with that patch, which `scripts/fetch_deps.sh` makes. The P2MR screens are in `views/p2mr_views.py`. |
+| `firmware/` | What changes in seedsigner-micropython-builder (`builder.patch`) and in seedsigner-raspi-lvgl (`raspi-lvgl.patch`) |
+| `app/` | The SeedSigner app: the [`p2mr-prototype`](https://github.com/kdmukAI-bot/seedsigner/commits/p2mr-prototype) branch of kdmukAI-bot/seedsigner, at the commit in `scripts/make_app.sh`, which `scripts/fetch_deps.sh` clones. The P2MR screens are in `views/p2mr_views.py`. |
 | `signer.py` | The offline signer as text in a terminal |
 | `coordinator/` | The online half, in Rust: a watch-only wallet on SHRINCSnet's fork of BDK |
 | `web/` | The wallet page: the online half as a static web page, which trades QR codes with the signer |
@@ -74,8 +74,10 @@ docker build -t p2mr-coordinator -f docker/coordinator.Dockerfile .
 PYTHONPATH=build/deps/embit/src python3 tests/regtest.py
 ```
 
-After a change in `app/` or `build/firmware`, `scripts/update_patches.sh` saves it to the
-patches.
+After a change in `build/firmware` or `build/pi/seedsigner-raspi-lvgl`,
+`scripts/update_patches.sh` saves it to the patches. A change to the app is a commit on the
+`p2mr-prototype` branch in `app/`; once the branch is pushed, the same script records the
+commit in `scripts/make_app.sh`.
 
 The app's own tests need the cUR library built for CPython; `tests/test_flows_p2mr.py` covers
 the P2MR screens.
@@ -157,6 +159,12 @@ usual display and buttons. The app is the same as the ESP32-P4's, on CPython. SH
 the Pi's GPU (the VideoCore IV's QPUs), and on the ARM alone when the GPU is not there or
 fails; both give the same signatures. In the app, SHRINCS takes about 0.38 s on the GPU with
 the progress bar (2.9 s on the ARM alone), and P-521 about 56 ms.
+
+SeedSigner OS builds the Pi Zero's kernel without the driver behind `/dev/vcio`. Turning on
+`CONFIG_BRCM_CHAR_DRIVERS` and `CONFIG_BCM_VCIO` in seedsigner-os's
+`opt/pi0/board/kernel.config` adds it; the
+[benchmark report's note](https://github.com/kdmukAI-bot/post-quantum-signature-benchmarks/blob/main/docs/knowledge/pi-zero-w-videocore-qpu-access.md)
+has the details.
 
 ```bash
 scripts/fetch_builder.sh
@@ -255,6 +263,6 @@ docker run --rm -v "$PWD:/w" -w /w p2mr-coordinator --wallet wallet.txt --help
   needs a way to get more of both.
 - No stateful SHRINCS signatures, multisig, or keys that combine schemes (SHRINCS with P-521,
   or either with secp256k1).
-- `app/` also fixes two bugs that are not specific to P2MR, both on MicroPython: `encode_qr.py` took
-  every display to be 240 pixels high and split animated QR codes into far too many frames, and the
-  OP_RETURN screen crashed.
+- The app's branch also fixes two bugs that are not specific to P2MR, both on MicroPython, each
+  in a commit of its own: `encode_qr.py` took every display to be 240 pixels high and split
+  animated QR codes into far too many frames, and the OP_RETURN screen crashed.

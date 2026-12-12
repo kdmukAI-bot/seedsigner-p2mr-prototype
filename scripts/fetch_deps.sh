@@ -1,7 +1,8 @@
 #!/bin/bash
 # Gets what the desktop builds and the tests need into build/deps, and makes app/. The
-# builder's checkout supplies the exact sources that the firmware uses. Only mbedTLS comes
-# from the network (ESP-IDF supplies it on the ESP32).
+# builder's checkout supplies the exact sources that the firmware uses. Only the app
+# (scripts/make_app.sh) and mbedTLS come from the network; on the ESP32, ESP-IDF supplies
+# mbedTLS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUILDER=$(realpath "${BUILDER:-../seedsigner-micropython-builder}")

@@ -1,21 +1,26 @@
 #!/bin/bash
-# Saves the changes in app/ and build/firmware as firmware/app.patch and
-# firmware/builder.patch, and those in build/pi/seedsigner-raspi-lvgl
-# (scripts/build_pi.sh) as firmware/raspi-lvgl.patch. Run it after editing any of them.
+# Saves the changes in build/firmware as firmware/builder.patch, and those in
+# build/pi/seedsigner-raspi-lvgl (scripts/build_pi.sh) as firmware/raspi-lvgl.patch, and
+# records app/'s commit in scripts/make_app.sh. Run it after changing any of them.
+#
+# app/ is the p2mr-prototype branch of kdmukAI-bot/seedsigner: commit a change there and
+# push the branch, so that a fresh clone (and the firmware build on GitHub) can get it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ROOT=$PWD
+STATUS=0
 
-# With an index of its own, to include new files without staging them
-(
-    cd app
-    GIT_INDEX_FILE=$(mktemp -u)
-    export GIT_INDEX_FILE
-    trap 'rm -f "$GIT_INDEX_FILE"' EXIT
-    git read-tree HEAD
-    git add --all
-    git diff --cached HEAD > "$ROOT/firmware/app.patch"
-)
+if [ -n "$(cd app && git status --porcelain)" ]; then
+    echo "app/ has changes that are not committed, so scripts/make_app.sh keeps its" \
+        "commit. Commit them on the p2mr-prototype branch and run this again." >&2
+    STATUS=1
+else
+    APP_COMMIT=$(cd app && git rev-parse HEAD)
+    sed -i "s/^APP_COMMIT=.*/APP_COMMIT=$APP_COMMIT/" scripts/make_app.sh
+    if [ -z "$(cd app && git branch -r --contains HEAD)" ]; then
+        echo "app/'s commit $APP_COMMIT is on no remote branch that app/ knows of:" \
+            "push the p2mr-prototype branch." >&2
+    fi
+fi
 
 # The screens are a submodule, which the builder's own diff leaves out
 SCREENS=deps/seedsigner-lvgl-screens
@@ -30,3 +35,5 @@ SCREENS=deps/seedsigner-lvgl-screens
 if [ -d build/pi/seedsigner-raspi-lvgl ]; then
     git -C build/pi/seedsigner-raspi-lvgl diff > firmware/raspi-lvgl.patch
 fi
+
+exit $STATUS

@@ -1,12 +1,17 @@
 #!/bin/bash
-# Makes app/, unless it is there: the builder's version of the SeedSigner app with
-# firmware/app.patch.
+# Makes app/, unless it is there: SeedSigner's app at APP_COMMIT, from the p2mr-prototype
+# branch of kdmukAI-bot/seedsigner. The branch is the builder's version of the app
+# (integration/lvgl-mpy) with the prototype's commits on top. Change the app by committing
+# on that branch in app/; scripts/update_patches.sh then records the new commit here.
+#
+# APP_REPO clones from elsewhere, such as a local copy with commits not yet pushed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-BUILDER=$(realpath "${BUILDER:-../seedsigner-micropython-builder}")
+APP_REPO=${APP_REPO:-https://github.com/kdmukAI-bot/seedsigner.git}
+APP_COMMIT=6e82bb516e2b1509548f7ddfa3df26aa845d76fa
 [ -d app ] && exit
-git clone --quiet --no-checkout "$BUILDER/deps/seedsigner" app
+# All the commits, but the files of only those checked out
+git clone --quiet --filter=blob:none --no-checkout "$APP_REPO" app
 cd app
 # The app shows the branch name as its version
-git checkout --quiet -b p2mr-prototype fd9ba8fc766f715668bc37fbb5485499def9e52f
-git apply ../firmware/app.patch
+git checkout --quiet -B p2mr-prototype "$APP_COMMIT"
