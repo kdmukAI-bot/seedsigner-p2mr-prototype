@@ -14,9 +14,10 @@
 # part of firmware/builder.patch. Both are copies in build/pi, so the real checkouts stay
 # untouched. Delete build/pi to start again from their current state.
 #
-# Needs Docker, git, the SDK image (seedsigner-raspi-lvgl's docker/build_sdk_image.sh),
-# mbedTLS (scripts/fetch_deps.sh), the builder (scripts/fetch_builder.sh), and
-# seedsigner-raspi-lvgl beside this folder (or $RASPI).
+# Needs Docker, git, mbedTLS (scripts/fetch_deps.sh), and the builder
+# (scripts/fetch_builder.sh). Docker pulls the SDK image from GitHub's registry. Uses
+# seedsigner-raspi-lvgl beside this folder (or at $RASPI), and fetches it there if it's
+# missing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -42,6 +43,17 @@ build_signer() {
 
 build_display() {
     local raspi=$PI/seedsigner-raspi-lvgl screens=$PI/seedsigner-lvgl-screens
+    if [ ! -d "$RASPI" ]; then
+        # Only the commit that the patch is for, without history, and the one submodule
+        # that the build uses. Its URL is for SSH, which a machine without a key can't
+        # use.
+        git init --quiet "$RASPI"
+        git -C "$RASPI" remote add origin https://github.com/kdmukAI-bot/seedsigner-raspi-lvgl.git
+        git -C "$RASPI" fetch --quiet --depth 1 origin "$RASPI_COMMIT"
+        git -C "$RASPI" checkout --quiet --detach FETCH_HEAD
+        git -C "$RASPI" -c url.https://github.com/.insteadOf=git@github.com: \
+            submodule update --quiet --init --depth 1 sources/cUR
+    fi
     if [ ! -d "$raspi" ]; then
         clone "$RASPI" "$raspi" "$RASPI_COMMIT"
         clone "$RASPI/sources/cUR" "$raspi/sources/cUR" \

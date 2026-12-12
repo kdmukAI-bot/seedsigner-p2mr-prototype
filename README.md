@@ -202,32 +202,50 @@ board before each boot's runs:
 
 ## The Raspberry Pi Zero W
 
-For a Pi Zero W running a SeedSigner OS dev image whose kernel has `/dev/vcio`, with the
-usual display and buttons. The app is the same as the ESP32-P4's, on CPython. SHRINCS signs on
-the Pi's GPU (the VideoCore IV's QPUs), and on the ARM alone when the GPU is not there or
-fails; both give the same signatures. In the app, SHRINCS takes about 0.38 s on the GPU with
-the progress bar (2.9 s on the ARM alone), and P-521 about 56 ms.
+For a Pi Zero W with the usual display and buttons. The app is the same as the ESP32-P4's, on
+CPython. SHRINCS signs on the Pi's GPU (the VideoCore IV's QPUs), and on the ARM alone when the
+GPU is not there or fails; both give the same signatures. In the app, SHRINCS takes about
+0.38 s on the GPU with the progress bar (2.9 s on the ARM alone), and P-521 about 56 ms.
 
-SeedSigner OS builds the Pi Zero's kernel without the driver behind `/dev/vcio`. Turning on
-`CONFIG_BRCM_CHAR_DRIVERS` and `CONFIG_BCM_VCIO` in seedsigner-os's
-`opt/pi0/board/kernel.config` adds it; the
+GitHub builds a SeedSigner OS dev image with the prototype as its app whenever something that
+goes into the image changes. To use that build, open the latest run of the
+[Pi Zero W image](https://github.com/kdmukAI-bot/seedsigner-p2mr-prototype/actions/workflows/pi-image.yml)
+workflow, download its artifact (this takes a GitHub account), unzip it, and write the `.img`
+to a microSD card as for any SeedSigner OS image. Writing it replaces what is on the card.
+
+It is a dev image: it has Wi-Fi, and an SSH server that takes root logins by password. It is
+for testing only.
+
+The image is SeedSigner OS's dev build for the Pi Zero, from seedsigner-os `ae9288f` (the
+tree that seedsigner-raspi-lvgl publishes already built), with two kernel options that
+SeedSigner OS leaves off: `CONFIG_BRCM_CHAR_DRIVERS` and `CONFIG_BCM_VCIO`. They add the
+driver behind `/dev/vcio`, which the GPU signer needs; the
 [benchmark report's note](https://github.com/kdmukAI-bot/post-quantum-signature-benchmarks/blob/main/docs/knowledge/pi-zero-w-videocore-qpu-access.md)
 has the details.
+
+To build the image yourself, with about 13 GB of free disk:
 
 ```bash
 scripts/fetch_builder.sh
 scripts/fetch_deps.sh
-scripts/build_pi.sh                       # the signer and the display module
+scripts/build_pi.sh          # the signer and the display module
+scripts/build_pi_image.sh    # build/pi-image/seedsigner_os.p2mr-prototype.pi0-dev.img
+```
+
+To try a change on a Pi that already runs a dev image with `/dev/vcio`, without writing a new
+card:
+
+```bash
 scripts/deploy_pi.sh seedsigner           # the Pi's ssh host; restarts the app
 scripts/deploy_pi.sh seedsigner --revert  # back to the image's own app
 ```
 
-`scripts/build_pi.sh` needs
+`scripts/build_pi.sh` uses
 [seedsigner-raspi-lvgl](https://github.com/kdmukAI-bot/seedsigner-raspi-lvgl) beside this
-folder and its SDK image (its `docker/build_sdk_image.sh`). The display module is
-seedsigner-raspi-lvgl with `firmware/raspi-lvgl.patch`, built from the ESP32-P4 firmware's
-screens. The deploy writes only under `/mnt/data/seedsigner`, where the image's `/start.sh`
-looks for an app before it runs its own.
+folder, and fetches it there if it's missing. The display module is seedsigner-raspi-lvgl with
+`firmware/raspi-lvgl.patch`, built from the ESP32-P4 firmware's screens. The deploy writes
+only under `/mnt/data/seedsigner`, where the image's `/start.sh` looks for an app before it
+runs its own.
 
 To check the Pi without touching it:
 
