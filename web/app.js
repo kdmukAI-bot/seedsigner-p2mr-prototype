@@ -35,6 +35,7 @@ let suggestedRate = null; // the last fee rate from the explorer
 let unsigned = null;      // the psbt on display
 let payment = null;       // what the page asked for when it was made
 let splitting = false;    // whether the form makes a split rather than a payment
+let firstCoin = false;    // while a test key's first coin comes in and gets split
 let final = null;         // the signed transaction
 let animation = null;
 let typing = null;        // the timer that waits for a pause in changing the form
@@ -118,6 +119,7 @@ async function showWallet(newWallet, newestKey) {
   show('pending', false);
   show('incomplete', false);
   show('faucet-note', false);
+  showCoinButtons();
   show('quick', !wallet && !key);
   show('key', Boolean(key));
   show('connect', !wallet);
@@ -137,6 +139,7 @@ async function refresh() {
   const status = await wallet.refresh();
   $('balance').textContent = sats(status.sats);
   describeInputs(status.coins);
+  showCoinButtons();
   $('pending').textContent = `${sats(status.pending)} of that is waiting for a block.`;
   show('pending', status.pending > 0);
   show('incomplete', !status.isComplete);
@@ -153,13 +156,13 @@ onClick('scan-wallet', null, async () => {
 });
 onClick('load-wallet', 'Loading...', () => loadWallet($('wallet-text').value));
 onClick('refresh', 'Checking...', refresh);
-onClick('claim', 'Asking the faucet...', async () => {
+onClick('claim', 'Asking the faucet...', () => getFirstCoin(async () => {
   await getCoins();
   // A test key's first deposit gets split right away, so that payments can spend several
   // coins. A SeedSigner's wallet keeps its coins as they came: its next transaction is the
   // visitor's choice, and a payment spends at most as many coins as it has.
   if (wallet.key && wallet.coins === 1) await splitHere();
-});
+}));
 onClick('split', 'Splitting...', () => (wallet.key ? splitHere() : startSplit()));
 onClick('cancel-split', null, async () => {
   stopSigning();
@@ -182,10 +185,35 @@ async function getCoins() {
   } catch (error) {
     show('pending', false);
     show('faucet-note');
+    // A new wallet's coins aren't known yet, and "Get test coins" waits for them
+    await refresh().catch(() => {});
     throw error;
   }
   wallet.remember(txid, await newTransaction(txid));
   await refresh();
+}
+
+/* Runs `action`, which gets coins from the faucet and may split them. Until it's done,
+ * there's no split to offer.
+ */
+async function getFirstCoin(action) {
+  firstCoin = true;
+  try {
+    await action();
+  } finally {
+    firstCoin = false;
+    showCoinButtons();
+  }
+}
+
+/* "Get test coins" is for an empty wallet. The page splits a test key's first coin itself, so
+ * its "Split into 10 coins" is there only if that didn't happen. A SeedSigner's wallet can
+ * split whatever coins it has. Both wait until the balance is known.
+ */
+function showCoinButtons() {
+  const coins = wallet?.coins;
+  show('claim', coins === 0);
+  show('split', wallet?.key ? coins === 1 && !firstCoin : coins > 0);
 }
 
 /* The faucet's transaction may take a few seconds to reach the explorer. */
@@ -210,9 +238,11 @@ onClick('start-quick', 'Making a key...', async () => {
   document.querySelector('input[value=any]').checked = true;
   show('create', false);
   try {
-    await getCoins();
-    // Not worth stopping for: a payment can still spend the one coin
-    await splitHere().catch(showError);
+    await getFirstCoin(async () => {
+      await getCoins();
+      // Not worth stopping for: a payment can still spend the one coin
+      await splitHere().catch(showError);
+    });
     await showTransaction();
   } catch (error) {
     show('create');

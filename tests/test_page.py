@@ -322,6 +322,8 @@ def quick_start(page, camera, explorer, faucet):
     assert page.inner_text("#address") == regtest.signer("address")
     # The split still waits for a block when the payment that spends its coins goes out
     left, split = page_split(page, 1_000_000, mined=False)
+    # Neither more coins nor another split to offer
+    assert not page.is_visible("#claim") and not page.is_visible("#split")
 
     # A payment from three of the coins, with a message
     psbt = follow_form(page, lambda: page.fill("#inputs", "3"))
@@ -351,6 +353,9 @@ def quick_start(page, camera, explorer, faucet):
     page.wait_for_selector("#error:not([hidden])")
     print("  ", page.inner_text("#error"))
     assert page.is_visible("#faucet-note") and page.is_visible("#create") and not page.is_visible("#sign")
+    # Another try at the faucet, and no coin to split
+    until(page, "!document.querySelector('#claim').hidden")
+    assert not page.is_visible("#split")
     photo(page, "quick-refused")
 
 
@@ -715,12 +720,16 @@ def main():
             until(page, "document.querySelector('#balance').textContent === '0 sats'")
             address = page.inner_text("#address")
             assert page.get_attribute("#faucet", "href") == "https://faucet.shrincsnet.com/?address=" + address
-            # The faucet's coin stays whole: the SeedSigner's wallet is not split unasked
+            # An empty wallet can get coins, and has nothing to split
+            assert page.is_visible("#claim") and not page.is_visible("#split")
+            # The faucet's coin stays whole: the SeedSigner's wallet is not split unasked, but
+            # it can be
             page.click("#claim")
             until(page, "document.querySelector('#balance').textContent === '1,000,000 sats'", 20)
-            page.wait_for_selector("#claim:not([disabled])")
+            page.wait_for_selector("#claim:not([disabled])", state="attached")
             assert page.inner_text("#send-title") == "Send" and not page.is_visible("#sign")
             assert page.get_attribute("#inputs", "max") == "1" and len(faucet.txids) == 1
+            assert not page.is_visible("#claim") and page.is_visible("#split")
             regtest.mine(faucet.txids[0])
             page.click("#refresh")
             until(page, "document.querySelector('#pending').hidden", 20)

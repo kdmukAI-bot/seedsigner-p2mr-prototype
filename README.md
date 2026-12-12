@@ -275,7 +275,8 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
   secp256k1 (the smallest signature, and the one scheme that the page can sign with), and
   broadcasts it. A SeedSigner's own wallet is never split unasked: "Split into 10 coins" makes
   the split as a transaction for the SeedSigner to sign like a payment. Payments are always
-  the SeedSigner's.
+  the SeedSigner's. "Get test coins" shows only while the wallet is empty, and a test key's
+  "Split into 10 coins" only if the page's own split didn't happen.
 - **Fee rate:** each new payment gets the rate that SHRINCSnet's explorer recommends for the next
   block, unless you enter another: anything from 0.1 sat/vB (SHRINCSnet's minimum) to 1,000,
   decimals included. Once its QR code is on display, the rate changes only if you change it.
