@@ -9,6 +9,15 @@ signature options of both: those of the
 and those of [HashCover](https://hashcover.org/)'s `OP_CHECKSHRINCS` in tapscript. Eight options
 in all.
 
+<p>
+<img src="docs/screenshots/800x480/01-sign-with.png" alt="The Sign With list of signature options" width="48%">
+<img src="docs/screenshots/800x480/13-signing-shrincs-p521-secp256k1-mid.png" alt="Signing with SHRINCS + P-521 + secp256k1: two check marks and a progress bar" width="48%">
+</p>
+
+Choosing a signature option, then signing with the SHRINCS + P-521 + secp256k1 hybrid, at the
+ESP32-P4 board's 800x480. The two elliptic curve signatures finish almost at once, and SHRINCS
+gets the progress bar.
+
 **For a test network only.** The signature schemes are drafts, the code is unreviewed, and
 the way keys are derived will change.
 
@@ -103,6 +112,12 @@ fee rate that the transaction pays with them.
 While it signs, the SeedSigner shows a checklist of the schemes. A scheme signs every input before
 the next one starts, the elliptic curves first: secp256k1 and P-521 take milliseconds and get
 their check marks almost at once. SHRINCS comes last, with one progress bar for all of the inputs.
+
+[docs/screenshots/800x480/](docs/screenshots/800x480/) has these screens at the ESP32-P4 board's
+800x480, made with the desktop screenshot generator from the screen settings that the app sends.
+Two sheets gather them: [the list and each option's approval
+screen](docs/screenshots/800x480/00-sheet-choice-and-approval.png), and [each option's checklist
+at the start, partway, and done](docs/screenshots/800x480/00-sheet-signing-checklists.png).
 
 ## Build and test
 
