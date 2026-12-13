@@ -46,8 +46,10 @@ HDRS := ../p2mr_signer.h ../p521_field.h ../p521_g_table.inc ../desktop/p2mr_mbe
 $(BUILD)/libp2mr_signer.so: $(OBJS) $(ASM_OBJS)
 	$(CC) -shared $(CFLAGS) $(P2MR_LDFLAGS) -o $@ $^ $(LDLIBS)
 
-# slh_fast.c's slh_sign() stands in for slhdsa-c's, which keeps the other parameter sets
-$(BUILD)/obj/slh_dsa.o: CFLAGS += -Dslh_sign=slh_sign_jade
+# slh_fast.c's slh_sign() and slh_keygen_internal() stand in for slhdsa-c's, which keep
+# the other parameter sets
+$(BUILD)/obj/slh_dsa.o: CFLAGS += -Dslh_sign=slh_sign_jade \
+	-Dslh_keygen_internal=slh_keygen_internal_jade
 ifeq ($(TARGET),pi0w)
 # slhdsa-c's compression (key generation, verification, the message hashes) is OpenSSL's
 # ARM code; this define only renames the C one there to sha2_256_compress_soft

@@ -1,7 +1,8 @@
 """
-Times one address derivation and one SHRINCS signature with the progress bar on each of
-several boots, and lists the tasks that used the processor meanwhile. Display work costs a
-different amount on some boots, so one boot is not enough to compare two builds.
+Times one address derivation (behind the spinner and on a still screen) and one SHRINCS
+signature (with the progress bar and on a still screen) on each of several boots, and lists
+the tasks that used the processor meanwhile. Display work costs a different amount on some
+boots, so one boot is not enough to compare two builds.
 
     .venv/bin/python scripts/time_boots.py PORT BOOTS
 """
@@ -28,9 +29,9 @@ def tasks():
     except Exception as e:
         return 0, {}
 
-def run(name, progress, func):
+def run(name, progress, func, animate=True):
     gc.collect()
-    runner.run_loading_screen("Timing...", progress=progress)
+    runner.run_loading_screen("Timing...", progress=progress, animate=animate)
     time.sleep_ms(300)
     total0, before = tasks()
     t = time.ticks_us()
@@ -48,6 +49,7 @@ def run(name, progress, func):
 keys = native.shrincs_keygen(bytes(range(48)), 0)
 bar = lambda p: runner.set_loading_screen_progress(p // 10)
 run("derive", None, lambda: P2MRWallet(bytes(range(64))).get(BRANCH__RECEIVE, 0))
+run("derive-still", None, lambda: P2MRWallet(bytes(range(1, 65))).get(BRANCH__RECEIVE, 0), False)
 run("bar", 0, lambda: native.shrincs_sign(keys[0], b"m" * 32, b"r" * 16, bar, *keys[2:]))
 run("still", 0, lambda: native.shrincs_sign(keys[0], b"m" * 32, b"r" * 16, None, *keys[2:]))
 '''

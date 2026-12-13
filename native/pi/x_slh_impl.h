@@ -43,14 +43,16 @@ void xs_ctx_init(xs_ctx* c, const uint8_t* sk);
 #ifdef P2MR_PI_GPU
 /* The WOTS+ chains of the hypertree's leaves and the FORS leaves can come from the Pi's
  * VideoCore IV QPUs (xs_gpu.c). wots_leaf() computes a leaf itself when xs_wots_pk_impl()
- * returns 0, and tree_unit() computes the FORS leaves itself when xs_fors_leaves_impl()
- * returns 0. xs_gpu_begin() returns 1 when the QPUs took the job. */
+ * returns 0, and build_trees() computes the FORS leaves itself when xs_fors_leaves_impl()
+ * returns 0. xs_gpu_begin() (signing) and xs_gpu_begin_top() (key generation: the top
+ * layer's leaves) return 1 when the QPUs took the job. */
 #define XS_HAVE_LEAF_IMPL 1
 int xs_wots_pk_impl(const xs_ctx* c, uint32_t layer, uint64_t tree, uint32_t kp, uint8_t* pk);
 int xs_fors_leaves_impl(uint64_t tree, uint32_t kp, uint32_t g0, uint32_t count,
                         uint32_t (*out)[4]);
 int xs_gpu_begin(const xs_ctx* c, uint32_t d, uint32_t hp, uint64_t i_tree, int top_cached,
                  uint32_t i_leaf, uint32_t k, uint32_t a);
+int xs_gpu_begin_top(const xs_ctx* c, uint32_t layer, uint32_t hp);
 void xs_gpu_end(void);
 #else
 #define XS_HAVE_LEAF_IMPL 0

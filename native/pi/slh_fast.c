@@ -1,9 +1,10 @@
 /*
- * The Raspberry Pi build's SLH-DSA signer, for the SHA2 parameter sets with n = 16 and
- * lg_w = 4 (SHRINCS's stateless path among them). It gives the same bytes as slhdsa-c's
- * slh_sign() and stands in for it: the Pi build compiles slh_dsa/slh_dsa.c with
- * -Dslh_sign=slh_sign_jade, and this file's slh_sign() calls slh_sign_jade() for any
- * other parameter set. Verification and key generation stay slhdsa-c's own.
+ * The Raspberry Pi build's SLH-DSA signing and key generation, for the SHA2 parameter
+ * sets with n = 16 and lg_w = 4 (SHRINCS's stateless path among them). They give the
+ * same bytes as slhdsa-c's slh_sign() and slh_keygen_internal() and stand in for them:
+ * the Pi build compiles slh_dsa/slh_dsa.c with -Dslh_sign=slh_sign_jade and
+ * -Dslh_keygen_internal=slh_keygen_internal_jade, and this file calls those for any
+ * other parameter set. Verification stays slhdsa-c's own.
  *
  * From pq-sig-bench (MIT, kdmukai), harness/linux/x_slh/slh_fast.c (2026-12-11), its
  * build for the Pi Zero W (XSLH=1 XCHAIN=arm XGPU=1, one thread). Changes from there:
@@ -26,6 +27,8 @@
  * - With P2MR_PI_GPU, the QPUs compute the FORS leaves and the WOTS+ chains of the
  *   hypertree's leaves while this thread builds the trees (xs_gpu.c). If the GPU is
  *   missing or fails, this thread computes them itself, with the same result.
+ * - Key generation builds the top layer's tree the same way, with its leaves' chains on
+ *   the QPUs, and saves the leaves for signing (slh_keygen_internal() below).
  *
  * Progress: the callback gets 10 to 1000, once for each percent, as slhdsa-c's progress
  * does in this repository (slh_dsa.c, slhi_progress()). The percentage is the work done
@@ -58,6 +61,9 @@ size_t slh_sign_jade(uint8_t* sig, const uint8_t* m, size_t m_sz, const uint8_t*
                      size_t ctx_sz, const uint8_t* sk, const uint8_t* addrnd,
                      const slh_param_t* prm, slh_progress_cb cb, void* ud,
                      const uint8_t* top_leaves);
+int slh_keygen_internal_jade(uint8_t* sk, uint8_t* pk, const uint8_t* sk_seed,
+                             const uint8_t* sk_prf, const uint8_t* pk_seed,
+                             const slh_param_t* prm, uint8_t* top_leaves_out);
 
 /* ADRS types (FIPS 205 section 4.2) */
 enum { T_WOTS_HASH = 0, T_WOTS_PK = 1, T_TREE = 2, T_FORS_TREE = 3, T_FORS_ROOTS = 4,
@@ -176,9 +182,10 @@ static void blk16(uint32_t w[16], const uint32_t a[5], uint32_t w7, const uint32
     w[15] = (64 + 22 + 16) * 8;
 }
 
-/* The block of two 16-byte inputs (H) after the midstate */
-static void blk32(uint32_t w[16], const uint32_t a[5], uint32_t w7, const uint32_t l[4],
-                  const uint32_t r[4])
+/* The block of two 16-byte inputs (H) after the midstate; inlined for the reason that
+ * node_block() gives */
+static inline __attribute__((always_inline)) void
+blk32(uint32_t w[16], const uint32_t a[5], uint32_t w7, const uint32_t l[4], const uint32_t r[4])
 {
     const uint32_t p[8] = { l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3] };
     memcpy(w, a, 5 * sizeof(uint32_t));
@@ -321,8 +328,11 @@ typedef struct {
     const uint8_t* cache; /* K_XMSS_CACHED: the top layer's leaves */
 } tree_job;
 
-static void node_block(const tree_job* j, unsigned h, uint32_t index, const uint32_t l[4],
-                       const uint32_t r[4], uint32_t w[16])
+/* Inlined in each tree's inner loop: signing's FORS trees alone have about 80,000 nodes,
+ * and a call for each cost signing 0.7% on the Pi Zero W */
+static inline __attribute__((always_inline)) void
+node_block(const tree_job* j, unsigned h, uint32_t index, const uint32_t l[4], const uint32_t r[4],
+           uint32_t w[16])
 {
     uint32_t a[5];
     if (j->kind == K_FORS) {
@@ -556,4 +566,60 @@ size_t slh_sign(uint8_t* sig, const uint8_t* m, size_t m_sz, const uint8_t* ctx,
     mbedtls_platform_zeroize(&var, sizeof(var));
     prog.cb = NULL;
     return (size_t)(p - sig);
+}
+
+/* ---- key generation ---- */
+
+/*
+ * slh_keygen_internal() (FIPS 205 Algorithm 18): PK.root is the root of the top layer's
+ * one tree. Its 2^hp WOTS+ leaves go to top_leaves_out when that is given, for
+ * slh_sign()'s top_leaves. With P2MR_PI_GPU their chains come from the QPUs, a unit of
+ * leaves at a time, and this thread compresses each leaf's chain ends as they come in.
+ */
+int slh_keygen_internal(uint8_t* sk, uint8_t* pk, const uint8_t* sk_seed, const uint8_t* sk_prf,
+                        const uint8_t* pk_seed, const slh_param_t* prm, uint8_t* top_leaves_out)
+{
+    if (!fast_params(prm)) {
+        return slh_keygen_internal_jade(sk, pk, sk_seed, sk_prf, pk_seed, prm, top_leaves_out);
+    }
+    const size_t n = 16;
+    const uint32_t layer = prm->d - 1;
+    const uint32_t count = 1u << prm->hp;
+    uint32_t(*nodes)[4] = malloc(count * 16);
+    if (!nodes) {
+        return -1;
+    }
+    memcpy(sk, sk_seed, n);
+    memcpy(sk + n, sk_prf, n);
+    memcpy(sk + 2 * n, pk_seed, n);
+
+    xs_ctx c;
+    xs_ctx_init(&c, sk);
+#ifdef P2MR_PI_GPU
+    xs_gpu_begin_top(&c, layer, prm->hp);
+#endif
+    for (uint32_t leaf = 0; leaf < count; leaf++) {
+        wots_leaf(&c, layer, 0, leaf, nodes[leaf]);
+        if (top_leaves_out) {
+            put_node(top_leaves_out + n * leaf, nodes[leaf]);
+        }
+    }
+    /* the tree's nodes, height by height; no authentication path to keep */
+    const tree_job j = { &c, K_XMSS, layer, 0, 0, prm->hp, 1, NULL, NULL, NULL };
+    for (unsigned h = 0; h < prm->hp; h++) {
+        for (uint32_t m = 0; m < count >> (h + 1); m++) {
+            uint32_t w[16];
+            node_block(&j, h + 1, m, nodes[2 * m], nodes[2 * m + 1], w);
+            hash_blk(&c, w, nodes[m]);
+        }
+    }
+#ifdef P2MR_PI_GPU
+    xs_gpu_end();
+#endif
+    memcpy(pk, pk_seed, n);
+    put_node(pk + n, nodes[0]);
+    memcpy(sk + 3 * n, pk + n, n);
+    mbedtls_platform_zeroize(&c, sizeof(c));
+    free(nodes);
+    return 0;
 }

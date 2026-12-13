@@ -48,7 +48,7 @@ It runs in three places:
 | `web/` | The wallet page: the online half as a static web page, which trades QR codes with the signer |
 | `tests/regtest.py` | The whole flow against SHRINCSnet's node, on a private chain |
 | `tests/board.py` | Drives the app on a board over its serial console |
-| `native/pi/` | The Raspberry Pi Zero W's SHRINCS signing, on its GPU or its ARM |
+| `native/pi/` | The Raspberry Pi Zero W's SHRINCS signing and key generation, on its GPU or its ARM |
 | `tests/pi_board.py` | Drives the app on a Raspberry Pi Zero W over ssh |
 
 `native/slh_dsa/` is a copy of slhdsa-c as Blockstream's jade-hbs has it (Apache-2.0, ISC,
@@ -205,10 +205,11 @@ The signing times here and in `docs/ux-proposal.md` come from these scripts, whi
 board before each boot's runs:
 
 ```bash
-# Deriving an address, and SHRINCS signing with and without the progress bar (3 boots)
+# Deriving an address with and without the spinner, and SHRINCS signing with and without
+# the progress bar (3 boots)
 .venv/bin/python scripts/time_boots.py $PORT 3
 
-# SHRINCS key generation and signing, without the progress bar
+# SHRINCS key generation and signing, without the progress bar, and the parts of an address
 .venv/bin/python scripts/time_ops.py $PORT
 
 # P-521, behind each screen the app can show while it signs (3 boots, 5 runs each)
@@ -218,9 +219,11 @@ board before each boot's runs:
 ## The Raspberry Pi Zero W
 
 For a Pi Zero W with the usual display and buttons. The app is the same as the ESP32-P4's, on
-CPython. SHRINCS signs on the Pi's GPU (the VideoCore IV's QPUs), and on the ARM alone when the
-GPU is not there or fails; both give the same signatures. In the app, SHRINCS takes about
-0.38 s on the GPU with the progress bar (2.9 s on the ARM alone), and P-521 about 56 ms.
+CPython. SHRINCS signs and makes keys on the Pi's GPU (the VideoCore IV's QPUs), and on the ARM
+alone when the GPU is not there or fails; both give the same keys and signatures. In the app,
+SHRINCS signing takes about 0.38 s on the GPU with the progress bar (2.9 s on the ARM alone),
+P-521 signing about 56 ms, and an address's keys about 0.12 s
+([docs/knowledge/pi-zero-w-gpu-key-generation.md](docs/knowledge/pi-zero-w-gpu-key-generation.md)).
 
 GitHub builds a SeedSigner OS dev image with the prototype as its app whenever something that
 goes into the image changes. To use that build, open the latest run of the

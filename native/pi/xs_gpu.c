@@ -1,20 +1,25 @@
 /*
  * The FORS leaves and the WOTS+ chains of the hypertree's leaves on the Raspberry Pi's
- * VideoCore IV QPUs, for slh_fast.c. Built for the Pi Zero W only (P2MR_PI_GPU).
+ * VideoCore IV QPUs, for slh_fast.c's signing and key generation. Built for the Pi Zero W
+ * only (P2MR_PI_GPU).
  *
  * From pq-sig-bench (MIT, kdmukai), harness/linux/x_gpu/xs_gpu.c (2026-12-11), with that
  * file's Pi Zero W defaults fixed: the compact kernels, the FORS leaves on the QPUs in
  * chunks of one tree, no leaves kept back for the ARM, and the sleep before each poll.
  * Changes for the app:
- * - The GPU is opened at the start of each signature and released at its end, so it
- *   holds no GPU memory between signatures (the camera shares that memory), and an app
- *   that is killed between signatures leaks none.
- * - p2mr_gpu_last() tells whether the last signature's QPU work was used.
- * - Settings from the environment: P2MR_GPU=0 signs on the ARM alone, P2MR_GPU_STATS=1
- *   prints each signature's GPU timings to stderr, and P2MR_GPU_TEST_FAIL=<n> makes one
- *   launch fail, to test the fallback (100: the WOTS+ PRF launch; 0 to 3: that layer's
- *   chain launch; 200 and 201: the first FORS chunk's PRF and F launches; 202: the
- *   middle chunk's F launch).
+ * - The GPU is opened at the start of each signature or key and released at its end, so
+ *   it holds no GPU memory between them (the camera shares that memory), and an app that
+ *   is killed between them leaks none.
+ * - p2mr_gpu_last() tells whether the last signature's or key's QPU work was used.
+ * - Key generation (xs_gpu_begin_top()): the WOTS+ chains of the top layer's leaves, the
+ *   same job as signing's for one layer, without FORS (below).
+ * - One job at a time: a call that finds another thread's job running gets 0 and works
+ *   on the ARM, and only the thread that began a job gets its leaves.
+ * - Settings from the environment: P2MR_GPU=0 signs and makes keys on the ARM alone,
+ *   P2MR_GPU_STATS=1 prints each job's GPU timings to stderr, and P2MR_GPU_TEST_FAIL=<n>
+ *   makes one launch fail, to test the fallback (100: the WOTS+ PRF launch; 0 to 7: that
+ *   unit's chain launch, below; 200 and 201: the first FORS chunk's PRF and F launches;
+ *   202: the middle chunk's F launch).
  *
  * At the start of slh_sign(), xs_gpu_begin() learns every layer's tree address (the
  * message digest fixes them all) and starts a helper thread, while the signing thread
@@ -23,18 +28,22 @@
  *      from SK.seed into a buffer of their own, then F over those values in place. Each
  *      lane derives its ADRS words and tree index from the uniforms and its lane number,
  *      so the ARM writes nothing per leaf. Each tree's leaves are published to
- *      tree_unit() as soon as they are in. Meanwhile it writes the ADRS words W0..W4 of
+ *      build_trees() as soon as they are in. Meanwhile it writes the ADRS words W0..W4 of
  *      the chains (in slices) and four rows of SK.seed into GPU memory;
  *   2. runs the 1-step kernel over all chains with W2 XORed to ADRS type WOTS_PRF and
  *      SK.seed as every lane's input: the chains' start values (PRF outputs), left in GPU
  *      memory; then zeroes the SK.seed rows;
- *   3. per layer, runs the 15-step kernel from those start values (the chains' ends,
- *      written over the start values) and copies the ends to ARM memory.
+ *   3. per unit, runs the 15-step kernel from those start values (the chains' ends,
+ *      written over the start values) and copies the ends to ARM memory. A unit is a
+ *      run of leaves: a layer when signing, and an eighth of the top layer in key
+ *      generation, so that the ARM compresses one unit's leaves while the QPUs compute
+ *      the next.
  * slh_fast.c builds the FORS trees from the leaves that xs_fors_leaves_impl() gives, and
- * gets each WOTS+ leaf's 35 chain ends from xs_wots_pk_impl(), waiting until its layer is
+ * gets each WOTS+ leaf's 35 chain ends from xs_wots_pk_impl(), waiting until its unit is
  * in. The public-key compression, the tree nodes, and the WOTS+ signatures stay on the
  * ARM. If anything on the GPU side fails, those two return 0 and the ARM computes the
- * leaves itself, so the output never changes.
+ * leaves itself, so the output never changes. Key generation runs steps 2 and 3 for the
+ * top layer's 512 leaves, which signing then takes from the saved leaves.
  *
  * Secrets: SK.seed (four 64-byte rows, zeroed right after the PRF launch), the FORS
  * secret values (between a chunk's two launches, overwritten in place by the leaves), and
@@ -65,6 +74,12 @@ static void xg_err(const char* fmt, ...);
 
 #define XG_LEN 35
 #define XG_MAX_LAYERS 8
+#define XG_MAX_UNITS XG_MAX_LAYERS
+/* Key generation's chain launches: each launch costs about 1 ms of mailbox call, but
+ * smaller ones let the ARM compress leaves sooner. On the Pi Zero W (2026-12-13), one
+ * key took 78.7 ms in 1 launch, 70.4 in 2, 67.5 in 4, and 66.7 in 8. */
+#define XG_KEYGEN_UNITS 8
+_Static_assert(XG_KEYGEN_UNITS <= XG_MAX_UNITS, "key generation has too many units");
 #define XG_QPUS 12
 #define XG_TIMEOUT_MS 700
 #define XG_T_WOTS_HASH 0u
@@ -101,18 +116,23 @@ static struct {
     uint32_t off_w, off_prf;
     uint32_t off_fcode, off_fbuf;
     const struct kernel *k1, *k15, *kf;
-    /* the current signature's job */
+    /* the current job */
     pthread_t th;
+    pthread_t owner; /* the thread that began the job, the only one served */
     int running;
     int failed;     /* a launch failed: wots_leaf() computes the GPU's leaves itself */
-    uint32_t ready; /* layers whose ends are in ARM memory */
+    uint32_t ready; /* leaves whose ends are in ARM memory, counted over the layers */
     int stats;
     int test_fail; /* P2MR_GPU_TEST_FAIL, or -1 */
     xs_ctx c;
     uint32_t nlayers, hp, leaves, groups;
+    uint32_t layer0; /* the ADRS layer of the job's first layer */
     /* Per layer: its first leaf, counted over the layers */
     uint32_t g0[XG_MAX_LAYERS + 1];
     uint64_t trees[XG_MAX_LAYERS];
+    /* Per chain launch: its first leaf, counted over the layers (multiples of 16) */
+    uint32_t nunits;
+    uint32_t u0[XG_MAX_UNITS + 1];
     uint32_t (*ends)[4];
     uint32_t* stage;
     /* FORS leaves on the QPUs for this signature */
@@ -355,7 +375,8 @@ static void xg_write_adrs(xg_adrs_pos* p, uint32_t to)
         for (uint32_t l = 0; l < 16; l++) {
             uint32_t a[5] = {0, 0, 0, 0, 0};
             if (p->layer < G.nlayers) {
-                xs_adrs_words(a, p->layer, G.trees[p->layer], XG_T_WOTS_HASH, p->kp, p->ch, 0);
+                xs_adrs_words(a, G.layer0 + p->layer, G.trees[p->layer], XG_T_WOTS_HASH, p->kp,
+                              p->ch, 0);
             }
             for (int r = 0; r < 5; r++) {
                 d[r * 16 + l] = a[r];
@@ -395,8 +416,8 @@ static void* xg_job(void* arg)
         }
     }
     /* FORS, tree by tree: the PRF launch, then F over its outputs in place (the leaves
-     * replace the FORS secret values), each tree published to tree_unit() as soon as its
-     * leaves are in. The chains' ADRS words are written in slices while the launches
+     * replace the FORS secret values), each tree published to build_trees() as soon as
+     * its leaves are in. The chains' ADRS words are written in slices while the launches
      * run. */
     xg_adrs_pos ap = {0, 0, 0, 0};
     if (G.fors) {
@@ -449,36 +470,36 @@ static void* xg_job(void* arg)
     const double t2 = xg_now();
     G.t_prf = t2 - t1;
     G.t_chain = G.t_read = 0;
-    /* chains, one launch per layer, 15 steps from the PRF outputs: each group reads its
-     * four rows before it writes its ends over them. The next layer's launch starts
-     * before this layer's ends are copied out. */
+    /* chains, one launch per unit, 15 steps from the PRF outputs: each group reads its
+     * four rows before it writes its ends over them. The next unit's launch starts
+     * before this unit's ends are copied out. */
     uint32_t s = 0;
     if (ok) {
         ok = (int)s != G.test_fail &&
              xg_start(XG_OFF_CODE15, XG_OFF_SB15, XG_OFF_UNIF15, XG_OFF_CTRL15, G.off_prf,
-                      4 * 64, 0, G.g0[s] * XG_LEN / 16, (G.g0[s + 1] - G.g0[s]) * XG_LEN / 16);
+                      4 * 64, 0, G.u0[s] * XG_LEN / 16, (G.u0[s + 1] - G.u0[s]) * XG_LEN / 16);
     }
-    while (ok && s < G.nlayers) {
+    while (ok && s < G.nunits) {
         const double a0 = xg_now();
         ok = xg_wait();
         const double a1 = xg_now();
         const uint32_t nx = s + 1;
         int next_ok = 1;
-        if (ok && nx < G.nlayers) {
+        if (ok && nx < G.nunits) {
             next_ok = (int)nx != G.test_fail &&
                       xg_start(XG_OFF_CODE15, XG_OFF_SB15, XG_OFF_UNIF15, XG_OFF_CTRL15,
-                               G.off_prf, 4 * 64, 0, G.g0[nx] * XG_LEN / 16,
-                               (G.g0[nx + 1] - G.g0[nx]) * XG_LEN / 16);
+                               G.off_prf, 4 * 64, 0, G.u0[nx] * XG_LEN / 16,
+                               (G.u0[nx + 1] - G.u0[nx]) * XG_LEN / 16);
         }
         const double a2 = xg_now();
         if (ok) {
-            xg_read(G.g0[s] * XG_LEN / 16, (G.g0[s + 1] - G.g0[s]) * XG_LEN / 16);
+            xg_read(G.u0[s] * XG_LEN / 16, (G.u0[s + 1] - G.u0[s]) * XG_LEN / 16);
         }
         G.t_chain += a1 - a0;
         G.t_read += xg_now() - a2;
         pthread_mutex_lock(&G.mu);
         if (ok) {
-            G.ready = nx;
+            G.ready = G.u0[nx];
         }
         pthread_cond_broadcast(&G.cv);
         pthread_mutex_unlock(&G.mu);
@@ -499,37 +520,90 @@ static void* xg_job(void* arg)
     return NULL;
 }
 
-/* Returns 1 when the QPUs took the job, 0 when the ARM does it all. */
-int xs_gpu_begin(const xs_ctx* c, uint32_t d, uint32_t hp, uint64_t i_tree, int top_cached,
-                 uint32_t i_leaf, uint32_t k, uint32_t a)
+/* Whether this call can start a job: the GPU is not turned off and no other thread's
+ * job is running. Called with G.mu held. */
+static int xg_may_begin(void)
 {
-    pthread_mutex_lock(&G.mu);
+    if (G.open) {
+        return 0;
+    }
     G.nlayers = 0;
+    G.nunits = 0;
     G.fors = 0;
     G.running = 0;
     G.last = 0;
     G.stats = getenv("P2MR_GPU_STATS") != NULL;
     const char* on = getenv("P2MR_GPU");
-    const uint32_t nl = top_cached ? d - 1 : d;
-    const uint32_t leaves = 1u << hp;
-    /* FORS leaves: k 2^a of them, in groups of 16, at least one group per QPU, and in
-     * chunks of one tree */
-    const uint32_t fgroups = a >= 8 && a <= 16 && k <= 64 ? (k << a) / 16 : 0;
-    if ((on && atoi(on) == 0) || d < 2 || nl < 1 || nl > XG_MAX_LAYERS || hp < 4 || hp > 12 ||
-        fgroups < XG_QPUS) {
-        pthread_mutex_unlock(&G.mu);
-        return 0;
-    }
+    return !(on && atoi(on) == 0);
+}
+
+/* Opens the GPU for nl layers of `leaves` leaves and fgroups FORS groups, and starts the
+ * helper thread. The caller has already set the job's layer addresses, units, and FORS
+ * fields. Called with G.mu held; returns 1 when the QPUs took the job. */
+static int xg_begin_job(const xs_ctx* c, uint32_t nl, uint32_t leaves, uint32_t fgroups)
+{
     G.t_begin = xg_now();
+    G.owner = pthread_self();
     /* x_gpu_open() cleans up after itself when it fails */
     if (!xg_open(nl * leaves * XG_LEN / 16, fgroups)) {
         G.open = 0;
-        pthread_mutex_unlock(&G.mu);
+        G.nlayers = 0;
+        G.nunits = 0;
+        G.fors = 0;
         return 0;
     }
     G.t_open = xg_now() - G.t_begin;
     for (uint32_t l = 0; l <= nl; l++) {
         G.g0[l] = l * leaves;
+    }
+    const char* tf = getenv("P2MR_GPU_TEST_FAIL");
+    G.test_fail = tf ? atoi(tf) : -1;
+    G.c = *c;
+    G.leaves = leaves;
+    G.groups = G.g0[nl] * XG_LEN / 16;
+    G.nlayers = nl;
+    G.ready = 0;
+    G.failed = 0;
+    G.t_wait = 0;
+    G.t_fors = 0;
+    G.running = pthread_create(&G.th, NULL, xg_job, NULL) == 0;
+    if (!G.running) {
+        G.nlayers = 0;
+        G.nunits = 0;
+        G.fors = 0;
+        mbedtls_platform_zeroize(&G.c, sizeof(G.c));
+        x_gpu_close(&G.g);
+        G.open = 0;
+    }
+    return G.running;
+}
+
+/* Signing: the FORS leaves and the hypertree's leaves below the top layer (all of them
+ * when top_cached is 0). Returns 1 when the QPUs took the job, 0 when the ARM does it
+ * all. */
+int xs_gpu_begin(const xs_ctx* c, uint32_t d, uint32_t hp, uint64_t i_tree, int top_cached,
+                 uint32_t i_leaf, uint32_t k, uint32_t a)
+{
+    pthread_mutex_lock(&G.mu);
+    const uint32_t nl = top_cached ? d - 1 : d;
+    const uint32_t leaves = 1u << hp;
+    /* FORS leaves: k 2^a of them, in groups of 16, at least one group per QPU, and in
+     * chunks of one tree */
+    const uint32_t fgroups = a >= 8 && a <= 16 && k <= 64 ? (k << a) / 16 : 0;
+    if (!xg_may_begin() || d < 2 || nl < 1 || nl > XG_MAX_LAYERS || hp < 4 || hp > 12 ||
+        fgroups < XG_QPUS) {
+        pthread_mutex_unlock(&G.mu);
+        return 0;
+    }
+    G.layer0 = 0;
+    G.hp = hp;
+    for (uint32_t l = 0; l < nl; l++) {
+        G.trees[l] = hp * l >= 64 ? 0 : i_tree >> (hp * l);
+    }
+    /* one chain launch per layer */
+    G.nunits = nl;
+    for (uint32_t l = 0; l <= nl; l++) {
+        G.u0[l] = l * leaves;
     }
     G.fors = 1;
     G.fors_tree = i_tree;
@@ -538,39 +612,61 @@ int xs_gpu_begin(const xs_ctx* c, uint32_t d, uint32_t hp, uint64_t i_tree, int 
     G.fors_groups = fgroups;
     G.fors_ready = 0;
     G.fors_chunk = (1u << a) / 16;
-    G.t_fors = 0;
-    const char* tf = getenv("P2MR_GPU_TEST_FAIL");
-    G.test_fail = tf ? atoi(tf) : -1;
-    G.c = *c;
-    G.hp = hp;
-    G.leaves = leaves;
-    G.groups = G.g0[nl] * XG_LEN / 16;
-    for (uint32_t l = 0; l < nl; l++) {
-        G.trees[l] = hp * l >= 64 ? 0 : i_tree >> (hp * l);
-    }
-    G.nlayers = nl;
-    G.ready = 0;
-    G.failed = 0;
-    G.t_wait = 0;
-    G.running = pthread_create(&G.th, NULL, xg_job, NULL) == 0;
-    if (!G.running) {
-        G.nlayers = 0;
-        G.fors = 0;
-        x_gpu_close(&G.g);
-        G.open = 0;
-    }
+    const int ok = xg_begin_job(c, nl, leaves, fgroups);
     pthread_mutex_unlock(&G.mu);
-    return G.running;
+    return ok;
+}
+
+/* Key generation: the 2^hp leaves of the top layer's one tree (tree address 0) at ADRS
+ * layer `layer`, in XG_KEYGEN_UNITS chain launches. Returns 1 when the QPUs took the
+ * job, 0 when the ARM does it all. */
+int xs_gpu_begin_top(const xs_ctx* c, uint32_t layer, uint32_t hp)
+{
+    pthread_mutex_lock(&G.mu);
+    const uint32_t leaves = 1u << hp;
+    /* each unit a multiple of 16 leaves, so of 16 chains, and at least one group per
+     * QPU */
+    if (!xg_may_begin() || hp < 4 || hp > 12 || leaves % (16 * XG_KEYGEN_UNITS) != 0) {
+        pthread_mutex_unlock(&G.mu);
+        return 0;
+    }
+    G.layer0 = layer;
+    G.hp = hp;
+    G.trees[0] = 0;
+    G.nunits = XG_KEYGEN_UNITS;
+    for (uint32_t u = 0; u <= XG_KEYGEN_UNITS; u++) {
+        G.u0[u] = u * (leaves / XG_KEYGEN_UNITS);
+    }
+    const int ok = xg_begin_job(c, 1, leaves, 0);
+    pthread_mutex_unlock(&G.mu);
+    return ok;
+}
+
+/* Whether the calling thread's job is the one running. Called with G.mu held. */
+static int xg_mine(void)
+{
+    return G.open && pthread_equal(G.owner, pthread_self());
+}
+
+/* Whether any job is open, without the lock: the ARM-only path asks for every leaf. A
+ * job that this thread began was opened before it asks, so 0 means none of its own. */
+static int xg_any_open(void)
+{
+    return __atomic_load_n(&G.open, __ATOMIC_ACQUIRE);
 }
 
 int xs_fors_leaves_impl(uint64_t tree, uint32_t kp, uint32_t g0, uint32_t count,
                         uint32_t (*out)[4])
 {
-    if (!G.fors || G.fors_tree != tree || G.fors_kp != kp || g0 % 16 || count % 16 ||
-        !count || g0 + count > G.fors_n) {
+    if (!xg_any_open()) {
         return 0;
     }
     pthread_mutex_lock(&G.mu);
+    if (!xg_mine() || !G.fors || G.fors_tree != tree || G.fors_kp != kp || g0 % 16 ||
+        count % 16 || !count || g0 + count > G.fors_n) {
+        pthread_mutex_unlock(&G.mu);
+        return 0;
+    }
     if (G.fors_ready < g0 + count && !G.failed) {
         const double w0 = xg_now();
         while (G.fors_ready < g0 + count && !G.failed) {
@@ -601,13 +697,20 @@ int xs_fors_leaves_impl(uint64_t tree, uint32_t kp, uint32_t g0, uint32_t count,
 int xs_wots_pk_impl(const xs_ctx* c, uint32_t layer, uint64_t tree, uint32_t kp, uint8_t* pk)
 {
     (void)c;
-    if (layer >= G.nlayers || G.trees[layer] != tree || kp >= G.leaves) {
+    if (!xg_any_open()) {
         return 0;
     }
     pthread_mutex_lock(&G.mu);
-    if (!G.failed && G.ready <= layer) {
+    const uint32_t li = layer - G.layer0;
+    if (!xg_mine() || layer < G.layer0 || li >= G.nlayers || G.trees[li] != tree ||
+        kp >= G.leaves) {
+        pthread_mutex_unlock(&G.mu);
+        return 0;
+    }
+    const uint32_t leaf = G.g0[li] + kp;
+    if (!G.failed && G.ready <= leaf) {
         const double w0 = xg_now();
-        while (!G.failed && G.ready <= layer) {
+        while (!G.failed && G.ready <= leaf) {
             pthread_cond_wait(&G.cv, &G.mu);
         }
         G.t_wait += xg_now() - w0;
@@ -617,7 +720,7 @@ int xs_wots_pk_impl(const xs_ctx* c, uint32_t layer, uint64_t tree, uint32_t kp,
     if (!ok) {
         return 0;
     }
-    const uint32_t base = (G.g0[layer] + kp) * XG_LEN;
+    const uint32_t base = leaf * XG_LEN;
     for (uint32_t ch = 0; ch < XG_LEN; ch++) {
         for (int w = 0; w < 4; w++) {
             const uint32_t v = G.ends[base + ch][w];
@@ -632,37 +735,45 @@ int xs_wots_pk_impl(const xs_ctx* c, uint32_t layer, uint64_t tree, uint32_t kp,
 
 void xs_gpu_end(void)
 {
+    pthread_mutex_lock(&G.mu);
+    const int mine = xg_mine();
+    pthread_mutex_unlock(&G.mu);
+    if (!mine) {
+        return;
+    }
     if (G.running) {
         pthread_join(G.th, NULL);
         G.running = 0;
         G.last = G.failed ? 2 : 1;
     }
     pthread_mutex_lock(&G.mu);
-    if (G.open) {
-        /* After a clean run every secret in the buffer has been overwritten (SK.seed
-         * rows zeroed, FORS secret values and WOTS+ secret keys replaced in place by
-         * public values), so only a failed run pays for zeroing the 3.8 MB */
-        const double z0 = xg_now();
-        x_gpu_close_zero(&G.g, G.last != 1);
-        G.open = 0;
-        if (G.stats) {
-            fprintf(stderr,
-                    "p2mr_signer GPU: open %.2f ms, FORS leaves in %.2f ms, PRF launch %.2f "
-                    "ms, chain launches %.2f ms, reads %.2f ms, QPUs done %.2f ms and "
-                    "signature %.2f ms after begin, ARM waited %.2f ms, close %.2f ms, %s\n",
-                    G.t_open * 1e3, G.t_fors * 1e3, G.t_prf * 1e3, G.t_chain * 1e3,
-                    G.t_read * 1e3, G.t_done * 1e3, (z0 - G.t_begin) * 1e3, G.t_wait * 1e3,
-                    (xg_now() - z0) * 1e3, G.failed ? "FAILED (ARM fallback)" : "ok");
-        }
+    /* After a clean run every secret in the buffer has been overwritten (SK.seed rows
+     * zeroed, FORS secret values and WOTS+ secret keys replaced in place by public
+     * values), so only a failed run pays for zeroing the 3.8 MB */
+    const double z0 = xg_now();
+    x_gpu_close_zero(&G.g, G.last != 1);
+    G.open = 0;
+    if (G.stats) {
+        fprintf(stderr,
+                "p2mr_signer GPU (%s): open %.2f ms, FORS leaves in %.2f ms, ADRS written "
+                "%.2f ms after open, PRF launch %.2f ms, chain launches %.2f ms, reads %.2f "
+                "ms, QPUs done %.2f ms and %s %.2f ms after begin, ARM waited %.2f ms, close "
+                "%.2f ms, %s\n",
+                G.fors ? "signature" : "key", G.t_open * 1e3, G.t_fors * 1e3,
+                G.t_write * 1e3, G.t_prf * 1e3,
+                G.t_chain * 1e3, G.t_read * 1e3, G.t_done * 1e3,
+                G.fors ? "signature" : "key", (z0 - G.t_begin) * 1e3, G.t_wait * 1e3,
+                (xg_now() - z0) * 1e3, G.failed ? "FAILED (ARM fallback)" : "ok");
     }
     G.nlayers = 0;
+    G.nunits = 0;
     G.fors = 0;
     mbedtls_platform_zeroize(&G.c, sizeof(G.c));
     pthread_mutex_unlock(&G.mu);
 }
 
-/* Whether the last SHRINCS signature used the QPUs: 0 no (the ARM signed alone), 1 yes,
- * 2 they failed partway and the ARM finished the work. */
+/* Whether the last SHRINCS signature or key used the QPUs: 0 no (the ARM worked alone),
+ * 1 yes, 2 they failed partway and the ARM finished the work. */
 int p2mr_gpu_last(void)
 {
     return G.last;
