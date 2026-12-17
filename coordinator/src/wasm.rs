@@ -86,11 +86,11 @@ fn answer(request: &[u8]) -> Result<Value> {
         "new_key" => {
             let mut entropy = [0u8; 16];
             fill_random(&mut entropy).map_err(|e| anyhow::anyhow!("{e}"))?;
-            return key(Mnemonic::from_entropy(&entropy)?, keys::EXPORTED_CHANGE_ADDRESSES);
+            return key(Mnemonic::from_entropy(&entropy)?, keys::TEST_KEY_CHANGE_ADDRESSES);
         }
         "read_key" => {
             let count = request["change_addresses"].as_u64().map(|count| count as usize);
-            let count = count.unwrap_or(keys::EXPORTED_CHANGE_ADDRESSES);
+            let count = count.unwrap_or(keys::TEST_KEY_CHANGE_ADDRESSES);
             return key(text(&request, "words")?.parse()?, count);
         }
         _ => {}

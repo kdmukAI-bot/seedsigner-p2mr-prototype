@@ -2,8 +2,8 @@
 
 A hybrid spend needs a signature from each of two or three schemes, so that it stays safe
 as long as any one of them holds. SHRINCSnet runs two proposals that do this in different
-ways, and the prototype signs both. S, P, and X below are an address's SHRINCS, P-521, and
-x-only secp256k1 keys, and m is the BIP 342 signature hash.
+ways, and the prototype signs both. S, P, and X below are a leaf's SHRINCS, P-521, and x-only
+secp256k1 keys, and m is the BIP 342 signature hash.
 
 ## The Delving design: hybrid keys
 
@@ -34,6 +34,20 @@ txid. The Delving design's chaining rules that out.
 
 ## Traps
 
+- **One seed for every scheme, but never one private key.** Each key comes from the seed
+  through a hash step of its own, labeled with the address and the scheme. Someone who
+  breaks one scheme then learns that scheme's key alone, and nothing about the seed or the
+  other keys. sipa set out this rule on Delving Bitcoin (topic 3338, post #215).
+- **A leaf without SHRINCS needs keys that no other leaf uses.** A spend shows its leaf's
+  script, and with it the leaf's keys. Suppose the `0xc4` leaf `<P>` used the same P as the
+  hybrid `<0x03 S P>`. A spend through the hybrid would then show P. Someone who can break
+  P-521 could spend the address's other coins through the `0xc4` leaf, with no SHRINCS
+  signature. They could also replace the hybrid spend while it waits in the mempool. The
+  prototype therefore gives its P-521, P-521 + secp256k1, and HashCover secp256k1 leaves keys
+  of their own. The leaves that need a SHRINCS signature can share S, P, and X, since seeing
+  those keys gets no one past SHRINCS. oryhp raised this on Delving Bitcoin (topic 3338, post
+  #212). SHRINCSnet's BDK fork has a descriptor that shares the key
+  (`hybrid_and_ecc_descriptor`: one P-521 key in both leaves).
 - **Push sizes.** The 115-byte and 147-byte keys need `OP_PUSHDATA1`; a direct push stops at
   75 bytes. The 98-byte ECC key does too.
 - **Relay limits on witness items.** SHRINCSnet relays items of up to 197 bytes in an ECC

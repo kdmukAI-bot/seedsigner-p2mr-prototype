@@ -2,20 +2,27 @@
 //! (keys.rs), which the web page can make for trying things out, and with which it signs
 //! its own splits of their coins (sign_with_test_key).
 //!
-//! It takes the public keys that the signer exports, builds unsigned psbts, and turns the
+//! It takes the addresses that the signer exports, builds unsigned psbts, and turns the
 //! signed psbts that come back into transactions. It has no network access: the caller
 //! hands over the raw transactions that involve the wallet. The command line (main.rs) and
 //! the web page (wasm.rs) both use it.
 //!
-//! Each address is a balanced P2MR tree of eight leaves, as p2mr/wallet.py describes: every
-//! signature option of the Delving Bitcoin design (0xc2 and 0xc4 leaves) and of HashCover
-//! (0xc0 leaves). SHRINCSnet's fork of BDK has no HashCover leaves, so its descriptors can't
-//! describe these addresses. The coordinator keeps the addresses and their coins itself.
-//! BDK builds each transaction from the coins it is handed, and checks the signatures in
-//! the Delving design's leaves.
+//! Each address is a balanced P2MR tree of eight leaves, as p2mr/wallet.py describes:
+//! every signature option of the Delving Bitcoin design (0xc2 and 0xc4 leaves) and of
+//! HashCover (0xc0 leaves). The export holds only each address's Merkle root, so the
+//! coordinator has none of the public keys. It knows the shape of every tree, and with it
+//! the size of each signature option, so it can still work out fees. When the signer
+//! signs a coin, it sends back the leaf that it signed for: the leaf's script and the
+//! control block that leads from it to the root. Only then does the coordinator see that
+//! leaf's keys.
+//!
+//! SHRINCSnet's fork of BDK has no HashCover leaves, so its descriptors can't describe
+//! these addresses. The coordinator keeps the addresses and their coins itself. BDK
+//! builds each transaction from the coins it is handed, and checks the signatures in the
+//! Delving design's leaves.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -33,7 +40,7 @@ use bdk_wallet::bitcoin::{
     Transaction, TxOut, Weight, Witness,
 };
 use bdk_wallet::error::CreateTxError;
-use bdk_wallet::p2mr::{self, p521};
+use bdk_wallet::p2mr;
 use bdk_wallet::shrincs::{self, scheme};
 use bdk_wallet::Wallet;
 use serde_json::{json, Value};
@@ -51,6 +58,10 @@ const MAX_FEE_RATE: f64 = 1000.0;
 /// The smallest coin that a split makes. Enough to pay for any signature at 1 sat/vB.
 const MIN_SPLIT_SATS: u64 = 2_000;
 const UNREADABLE: &str = "That P2MR wallet can't be read. Is it complete?";
+/// The wallet that BDK builds each transaction with. It never holds a coin, so its
+/// descriptor doesn't matter. This one is a taproot key that no one can sign for: BIP
+/// 341's NUMS point.
+const BUILDER_DESCRIPTOR: &str = "tr(50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0)";
 
 const OP_PUSHDATA1: u8 = 0x4c;
 const OP_CHECKSIG: u8 = 0xac;
@@ -204,6 +215,47 @@ fn push(data: &[u8]) -> Vec<u8> {
     }
 }
 
+/// The public keys of one leaf: a SHRINCS key (48 bytes), a P-521 key (66 bytes), and an
+/// x-only secp256k1 key (32 bytes). Each leaf uses only some of them.
+#[derive(Clone, Default)]
+pub(crate) struct LeafKeys {
+    pub(crate) shrincs: Vec<u8>,
+    pub(crate) p521: Vec<u8>,
+    pub(crate) secp256k1: Vec<u8>,
+}
+
+impl LeafKeys {
+    /// Keys of the right sizes, for working out the sizes of scripts and witnesses
+    fn stand_ins() -> Self {
+        LeafKeys {
+            shrincs: vec![0; shrincs::PUBLIC_KEY_SIZE],
+            p521: vec![0; p2mr::P521_PUBLIC_KEY_SIZE],
+            secp256k1: vec![0; SECP256K1_KEY_SIZE],
+        }
+    }
+}
+
+/// The public keys of one address, as p2mr/wallet.py derives them. The five leaves that
+/// need a SHRINCS signature share one set of keys. Each of the other three leaves has
+/// keys of its own, so that a spend through another leaf shows none of them.
+pub(crate) struct AddressKeys {
+    pub(crate) shared: LeafKeys,
+    pub(crate) p521: LeafKeys,
+    pub(crate) p521_secp256k1: LeafKeys,
+    pub(crate) hashcover_secp256k1: LeafKeys,
+}
+
+impl AddressKeys {
+    fn of(&self, leaf: Leaf) -> &LeafKeys {
+        match leaf {
+            Leaf::P521 => &self.p521,
+            Leaf::P521Secp256k1 => &self.p521_secp256k1,
+            Leaf::HashCoverSecp256k1 => &self.hashcover_secp256k1,
+            _ => &self.shared,
+        }
+    }
+}
+
 /// One leaf of an address's tree.
 struct LeafScript {
     leaf: Leaf,
@@ -216,9 +268,10 @@ struct LeafScript {
 }
 
 impl LeafScript {
-    /// The leaf's script and signatures for the SHRINCS, P-521, and x-only secp256k1 keys.
-    fn new(leaf: Leaf, s: &[u8], p: &[u8], x: &[u8]) -> Self {
+    /// The leaf's script and signatures for its keys.
+    fn new(leaf: Leaf, keys: &LeafKeys) -> Self {
         use Scheme::{P521 as P, Secp256k1 as X, Shrincs as S};
+        let (s, p, x) = (keys.shrincs.as_slice(), keys.p521.as_slice(), keys.secp256k1.as_slice());
         let pqc = |key_type: u8, keys: &[&[u8]], schemes: &[Scheme]| {
             let key = [&[key_type], keys.concat().as_slice()].concat();
             ([push(&key), vec![OP_CHECKSIG]].concat(), vec![Item::new(&key, schemes, true)])
@@ -247,6 +300,30 @@ impl LeafScript {
         LeafScript { leaf, script, items, hash, control_block: vec![leaf.version() | 1] }
     }
 
+    /// The leaf that a signer sent back: its script, under the control block that leads
+    /// from it to the root. None unless the script is one of the eight leaves' and the
+    /// control block leads to the root in `script_pubkey`.
+    fn returned(script: &[u8], control_block: &[u8], script_pubkey: &ScriptBuf) -> Option<Self> {
+        let version = *control_block.first()?;
+        let path = &control_block[1..];
+        if path.len() % 32 != 0 {
+            return None;
+        }
+        let mut leaf = Leaf::ALL
+            .into_iter()
+            .filter(|leaf| leaf.version() | 1 == version)
+            .find_map(|leaf| leaf.keys_in(script).map(|keys| LeafScript::new(leaf, &keys)))?;
+        // Each step up the tree hashes the two nodes in sorted order, as in BIP 341
+        let root = path.chunks(32).fold(TapNodeHash::from(leaf.hash), |node, sibling| {
+            TapNodeHash::from_node_hashes(node, TapNodeHash::from_byte_array(sibling.try_into().unwrap()))
+        });
+        if p2mr_script_pubkey(root.as_byte_array()) != *script_pubkey {
+            return None;
+        }
+        leaf.control_block = control_block.to_vec();
+        Some(leaf)
+    }
+
     /// The witness, with stand-ins of the right sizes for missing signatures.
     fn witness(&self, signatures: &[Vec<u8>]) -> Witness {
         let mut stack: Vec<Vec<u8>> = signatures.to_vec();
@@ -264,6 +341,39 @@ impl LeafScript {
     fn satisfaction_weight(&self) -> Weight {
         Weight::from_wu_usize(self.witness(&[]).size() - Witness::new().size())
     }
+}
+
+impl Leaf {
+    /// The keys in a script of this leaf, or None if the script isn't one. Every key has
+    /// a fixed size, so each has a fixed place in the script. A push of up to 75 bytes
+    /// takes one byte before the data, and a longer push two. A key in the PQC leaf
+    /// version starts with its type byte.
+    fn keys_in(self, script: &[u8]) -> Option<LeafKeys> {
+        const S: usize = shrincs::PUBLIC_KEY_SIZE;
+        const P: usize = p2mr::P521_PUBLIC_KEY_SIZE;
+        const X: usize = SECP256K1_KEY_SIZE;
+        let at = |start: usize, size: usize| script.get(start..start + size).map(<[u8]>::to_vec);
+        let none = LeafKeys::default();
+        let keys = match self {
+            Leaf::Shrincs => LeafKeys { shrincs: at(2, S)?, ..none },
+            Leaf::ShrincsP521 => LeafKeys { shrincs: at(3, S)?, p521: at(3 + S, P)?, ..none },
+            Leaf::ShrincsP521Secp256k1 => {
+                LeafKeys { shrincs: at(3, S)?, p521: at(3 + S, P)?, secp256k1: at(3 + S + P, X)? }
+            }
+            Leaf::P521 => LeafKeys { p521: at(1, P)?, ..none },
+            Leaf::P521Secp256k1 => LeafKeys { p521: at(2, P)?, secp256k1: at(2 + P, X)?, ..none },
+            Leaf::HashCoverShrincs => LeafKeys { shrincs: at(1, S)?, ..none },
+            Leaf::HashCoverShrincsSecp256k1 => LeafKeys { secp256k1: at(1, X)?, shrincs: at(3 + X, S)?, ..none },
+            Leaf::HashCoverSecp256k1 => LeafKeys { secp256k1: at(1, X)?, ..none },
+        };
+        // The places only guess. The script rebuilt from those keys has to be the same.
+        (LeafScript::new(self, &keys).script.as_bytes() == script).then_some(keys)
+    }
+}
+
+/// OP_2, then a push of the 32-byte root: witness version 2
+fn p2mr_script_pubkey(root: &[u8; 32]) -> ScriptBuf {
+    ScriptBuf::from_bytes([&[0x52, 0x20], root.as_slice()].concat())
 }
 
 /// The root of a balanced tree of the leaves, whose number is a power of two. Adds the
@@ -288,38 +398,28 @@ fn merkle_root(leaves: &mut [LeafScript]) -> TapNodeHash {
     nodes[0].0
 }
 
-/// One address of the export: a tree of eight leaves.
-struct WalletAddress {
-    shrincs_key: Vec<u8>,
-    p521_key: Vec<u8>,
+/// An address's tree of eight leaves.
+pub(crate) struct Tree {
     leaves: Vec<LeafScript>,
-    script_pubkey: ScriptBuf,
+    pub(crate) script_pubkey: ScriptBuf,
 }
 
-impl WalletAddress {
-    /// `keys` is a SHRINCS key (48 bytes), a P-521 key (66 bytes), and an x-only secp256k1
-    /// key (32 bytes), in hex.
-    fn new(keys: &str) -> Result<Self> {
-        let bytes = Vec::<u8>::from_hex(keys).context(UNREADABLE)?;
-        ensure!(
-            bytes.len() == shrincs::PUBLIC_KEY_SIZE + p2mr::P521_PUBLIC_KEY_SIZE + SECP256K1_KEY_SIZE,
-            UNREADABLE
-        );
-        let (shrincs_key, rest) = bytes.split_at(shrincs::PUBLIC_KEY_SIZE);
-        let (p521_key, secp256k1_key) = rest.split_at(p2mr::P521_PUBLIC_KEY_SIZE);
-        scheme::PublicKey::from_slice(shrincs_key).map_err(|_| anyhow!(UNREADABLE))?;
-        p521::PublicKey::from_slice(p521_key).map_err(|_| anyhow!(UNREADABLE))?;
-        XOnlyPublicKey::from_slice(secp256k1_key).map_err(|_| anyhow!(UNREADABLE))?;
-
-        let mut leaves: Vec<_> =
-            Leaf::ALL.iter().map(|leaf| LeafScript::new(*leaf, shrincs_key, p521_key, secp256k1_key)).collect();
+impl Tree {
+    pub(crate) fn new(keys: &AddressKeys) -> Self {
+        let mut leaves: Vec<_> = Leaf::ALL.iter().map(|leaf| LeafScript::new(*leaf, keys.of(*leaf))).collect();
         let root = merkle_root(&mut leaves);
-        Ok(WalletAddress {
-            shrincs_key: shrincs_key.to_vec(),
-            p521_key: p521_key.to_vec(),
-            leaves,
-            // OP_2, then a push of the root: witness version 2
-            script_pubkey: ScriptBuf::from_bytes([&[0x52, 0x20], root.as_byte_array().as_slice()].concat()),
+        Tree { leaves, script_pubkey: p2mr_script_pubkey(root.as_byte_array()) }
+    }
+
+    /// A tree with stand-in keys. Every address's tree has its shape and sizes: the keys
+    /// change neither.
+    fn layout() -> Self {
+        let keys = LeafKeys::stand_ins();
+        Tree::new(&AddressKeys {
+            shared: keys.clone(),
+            p521: keys.clone(),
+            p521_secp256k1: keys.clone(),
+            hashcover_secp256k1: keys,
         })
     }
 
@@ -330,13 +430,6 @@ impl WalletAddress {
     /// The most that spending one coin can add, with any of these leaves.
     fn satisfaction_weight(&self, leaves: &[Leaf]) -> Weight {
         leaves.iter().map(|leaf| self.leaf(*leaf).satisfaction_weight()).max().unwrap_or(Weight::ZERO)
-    }
-
-    /// Two of the Delving design's leaves, as BDK's descriptors know them: enough for a
-    /// wallet that only builds transactions from the coins it is handed.
-    fn delving_descriptor(&self) -> String {
-        let (shrincs, p521) = (hex(&self.shrincs_key), hex(&self.p521_key));
-        format!("mr({{pk_mr(shrincs({shrincs})),pk_mr(p521({p521}))}})")
     }
 }
 
@@ -350,7 +443,9 @@ struct Coin {
 /// The wallet's addresses, each with its own keys.
 pub struct Coordinator {
     /// The receive address, and then the change addresses in order
-    addresses: Vec<WalletAddress>,
+    addresses: Vec<ScriptBuf>,
+    /// The shape and sizes of every address's tree
+    layout: Tree,
     coins: BTreeMap<OutPoint, Coin>,
     network: Network,
     /// How many of the change addresses are used up. They are used in order.
@@ -361,7 +456,7 @@ impl Coordinator {
     /// `export` is the text that the signer exports. `transactions` are raw transactions
     /// (hex) that pay the wallet or spend from it.
     pub fn new(export: &str, network: Network, transactions: &[String]) -> Result<Self> {
-        let keys = export
+        let roots = export
             .trim()
             .strip_prefix(EXPORT_PREFIX)
             .context("That is not a P2MR wallet. It starts with P2MR:")?;
@@ -370,7 +465,14 @@ impl Coordinator {
             .map(|hex| deserialize_hex::<Transaction>(hex.trim()))
             .collect::<Result<Vec<_>, _>>()
             .context("A transaction can't be read.")?;
-        let addresses = keys.split('/').map(WalletAddress::new).collect::<Result<Vec<_>>>()?;
+        // Each address's Merkle root, in hex
+        let addresses = roots
+            .split('/')
+            .map(|root| {
+                let root = Vec::<u8>::from_hex(root).ok().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+                Ok(p2mr_script_pubkey(&root.context(UNREADABLE)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // A coin is an output to one of the addresses that none of the transactions spends
         let spent: HashSet<OutPoint> =
@@ -380,7 +482,7 @@ impl Coordinator {
         for tx in &transactions {
             let txid = tx.compute_txid();
             for (vout, txout) in tx.output.iter().enumerate() {
-                let Some(number) = addresses.iter().position(|a| a.script_pubkey == txout.script_pubkey) else {
+                let Some(number) = addresses.iter().position(|a| *a == txout.script_pubkey) else {
                     continue;
                 };
                 paid[number] = true;
@@ -391,7 +493,7 @@ impl Coordinator {
             }
         }
         let change_used = paid[1..].iter().rposition(|paid| *paid).map_or(0, |last| last + 1);
-        Ok(Self { addresses, coins, network, change_used })
+        Ok(Self { addresses, layout: Tree::layout(), coins, network, change_used })
     }
 
     /// The receive address, and then the change addresses.
@@ -399,7 +501,7 @@ impl Coordinator {
         self.addresses
             .iter()
             .map(|address| {
-                Address::from_script(&address.script_pubkey, self.network)
+                Address::from_script(address, self.network)
                     .expect("a witness program")
                     .to_string()
             })
@@ -443,7 +545,7 @@ impl Coordinator {
             Ok(PushBytesBuf::try_from(text.as_bytes().to_vec())?)
         });
         let message = message.transpose()?;
-        let change = self.addresses.get(1 + self.change_used).map(|a| a.script_pubkey.clone()).context(
+        let change = self.addresses.get(1 + self.change_used).cloned().context(
             "All of this wallet's change addresses have been used. Start over with another key.",
         )?;
 
@@ -500,7 +602,7 @@ impl Coordinator {
     pub fn split(&mut self, count: usize, fee_rate: f64, signature: Signature) -> Result<(Psbt, Value)> {
         ensure!((2..=100).contains(&count), "Split into 2 to 100 coins.");
         let fee_rate = to_fee_rate(fee_rate)?;
-        let receive = self.addresses[0].script_pubkey.clone();
+        let receive = self.addresses[0].clone();
         let coins = self.inputs(&signature.leaves());
         ensure!(!coins.is_empty(), "This wallet has no coins yet.");
         let total: u64 = coins.iter().map(|(_, input, _)| input.witness_utxo.as_ref().unwrap().value.to_sat()).sum();
@@ -545,18 +647,15 @@ impl Coordinator {
     /// Every coin as a psbt input that offers these leaves and nothing else, with its
     /// satisfaction weight: the largest coins first.
     fn inputs(&self, leaves: &[Leaf]) -> Vec<(OutPoint, psbt::Input, Weight)> {
+        let weight = self.layout.satisfaction_weight(leaves);
         let mut inputs: Vec<_> = self
             .coins
             .iter()
             .map(|(outpoint, coin)| {
-                let owner = &self.addresses[coin.number];
                 let mut input = psbt::Input { witness_utxo: Some(coin.txout.clone()), ..Default::default() };
-                for leaf in leaves {
-                    let leaf = owner.leaf(*leaf);
-                    input.proprietary.insert(p2mr::psbt_leaf_script_key(&leaf.control_block), leaf.script.to_bytes());
-                }
+                input.proprietary.insert(signature_types_key(), signature_types(leaves));
                 input.proprietary.insert(address_number_key(), address_number(coin.number));
-                (*outpoint, input, owner.satisfaction_weight(leaves))
+                (*outpoint, input, weight)
             })
             .collect();
         inputs.sort_by_key(|(_, input, _)| Reverse(input.witness_utxo.as_ref().unwrap().value));
@@ -575,7 +674,7 @@ impl Coordinator {
     ) -> Result<Psbt, CreateTxError> {
         // BDK builds transactions only from a wallet. This one has no coins of its own: it
         // puts together the coins it is handed.
-        let mut builder_wallet = Wallet::create_single(self.addresses[0].delving_descriptor())
+        let mut builder_wallet = Wallet::create_single(BUILDER_DESCRIPTOR)
             .network(self.network)
             .create_wallet_no_persist()
             .expect("a valid descriptor");
@@ -622,36 +721,50 @@ impl Coordinator {
 
         let mut signatures = Vec::new();
         for index in 0..psbt.inputs.len() {
-            let owner = self
-                .number_of(&prevouts[index].script_pubkey)
-                .map(|number| &self.addresses[number])
-                .with_context(|| format!("Input {index} does not spend from this wallet."))?;
-            // The signer's signatures: fields whose keys are a public key and the leaf hash,
-            // one for each of the leaf's witness items
-            let fields: Vec<_> = psbt.inputs[index]
+            let script_pubkey = &prevouts[index].script_pubkey;
+            ensure!(self.number_of(script_pubkey).is_some(), "Input {index} does not spend from this wallet.");
+            let input = &psbt.inputs[index];
+            // The leaf that the signer signed for: its script, under its control block
+            let returned: Vec<_> = input
+                .proprietary
+                .iter()
+                .filter(|(key, _)| {
+                    key.prefix == p2mr::PSBT_P2MR_PREFIX && key.subtype == p2mr::PSBT_P2MR_LEAF_SCRIPT_SUBTYPE
+                })
+                .collect();
+            let (control_block, script) = match returned.as_slice() {
+                [one] => *one,
+                [] => bail!("Input {index} isn't signed."),
+                _ => bail!("Input {index} has more than one spending script."),
+            };
+            let leaf = LeafScript::returned(script, &control_block.key, script_pubkey)
+                .with_context(|| format!("Input {index} has a spending script that is not this wallet's."))?;
+            // The fee was budgeted for the leaves that it offered
+            ensure!(
+                offered(input).contains(&leaf.leaf),
+                "Input {index} was signed through a spending script that this transaction didn't offer."
+            );
+            // The signer's signatures: fields whose keys are a public key and the leaf
+            // hash, one for each of the leaf's witness items
+            let fields: Vec<_> = input
                 .proprietary
                 .iter()
                 .filter(|(key, _)| key.prefix == p2mr::PSBT_P2MR_PREFIX && key.subtype == p2mr::PSBT_P2MR_SIG_SUBTYPE)
                 .collect();
-            let signed_leaves: Vec<(&LeafScript, Vec<Vec<u8>>)> = owner
-                .leaves
+            let sigs = leaf
+                .items
                 .iter()
-                .filter_map(|leaf| {
-                    let sigs = leaf.items.iter().map(|item| {
-                        let key = [item.key.as_slice(), leaf.hash.as_byte_array()].concat();
-                        fields.iter().find(|(field, _)| field.key == key).map(|(_, sig)| sig.to_vec())
-                    });
-                    Some((leaf, sigs.collect::<Option<Vec<_>>>()?))
+                .map(|item| {
+                    let key = [item.key.as_slice(), leaf.hash.as_byte_array()].concat();
+                    fields.iter().find(|(field, _)| field.key == key).map(|(_, sig)| sig.to_vec())
                 })
-                .collect();
-            let [(leaf, sigs)] = signed_leaves.as_slice() else {
-                bail!("Input {index} needs the signatures of one spending script.");
-            };
+                .collect::<Option<Vec<_>>>()
+                .with_context(|| format!("Input {index} is missing a signature."))?;
             ensure!(fields.len() == sigs.len(), "Input {index} has signatures that it doesn't need.");
-            psbt.inputs[index].final_script_witness = Some(leaf.witness(sigs));
+            psbt.inputs[index].final_script_witness = Some(leaf.witness(&sigs));
 
             if leaf.leaf.is_hashcover() {
-                verify_hashcover(&psbt.unsigned_tx, index, &prevouts, leaf, sigs)
+                verify_hashcover(&psbt.unsigned_tx, index, &prevouts, &leaf, &sigs)
                     .with_context(|| format!("Input {index}"))?;
             } else {
                 // SHRINCSnet's library checks the Delving design's leaves, hybrids included
@@ -686,18 +799,24 @@ impl Coordinator {
             .map(|input| input.witness_utxo.clone().context("An input has no amount."))
             .collect::<Result<Vec<_>>>()?;
         let secp = Secp256k1::new();
+        // Each address's tree, which needs all of its keys: SHRINCS's take the longest
+        let mut trees = BTreeMap::new();
         for index in 0..psbt.inputs.len() {
             let number = self
                 .number_of(&prevouts[index].script_pubkey)
                 .with_context(|| format!("Input {index} does not spend from this wallet."))?;
-            let leaf = self.addresses[number].leaf(Leaf::HashCoverSecp256k1);
             ensure!(
-                psbt.inputs[index].proprietary.contains_key(&p2mr::psbt_leaf_script_key(&leaf.control_block)),
+                offered(&psbt.inputs[index]).contains(&Leaf::HashCoverSecp256k1),
                 "Input {index} doesn't offer HashCover secp256k1."
             );
-            let keypair = keys::secp256k1_keypair(mnemonic, number)?;
+            let tree = match trees.entry(number) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Tree::new(&keys::address_keys(mnemonic, number)?)),
+            };
+            ensure!(tree.script_pubkey == prevouts[index].script_pubkey, "That test key is not this wallet's.");
+            let leaf = tree.leaf(Leaf::HashCoverSecp256k1);
+            let keypair = keys::hashcover_secp256k1_keypair(mnemonic, number)?;
             let key = &leaf.items[0].key;
-            ensure!(keypair.x_only_public_key().0.serialize().as_slice() == key, "That test key is not this wallet's.");
             let sighash = shrincs::mux_sighash(
                 &psbt.unsigned_tx,
                 index,
@@ -716,13 +835,17 @@ impl Coordinator {
                 key: [key.as_slice(), leaf.hash.as_byte_array()].concat(),
             };
             psbt.inputs[index].proprietary.insert(field, sig.serialize().to_vec());
+            // As the signer does, the leaf that it signed for
+            psbt.inputs[index]
+                .proprietary
+                .insert(p2mr::psbt_leaf_script_key(&leaf.control_block), leaf.script.to_bytes());
         }
         Ok(psbt)
     }
 
     /// Which address has this script: its place in the export.
     fn number_of(&self, script_pubkey: &ScriptBuf) -> Option<usize> {
-        self.addresses.iter().position(|address| &address.script_pubkey == script_pubkey)
+        self.addresses.iter().position(|address| address == script_pubkey)
     }
 }
 
@@ -779,10 +902,6 @@ fn verify_hashcover(
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// FeeRate counts sats per 1,000 weight units: steps of 1/250 sat per vbyte. The rate
 /// rounds to the nearest 1/1,000 sat per vbyte first (Bitcoin Core's precision), so that
 /// float error can't tip it into the next step, and then up to a whole step, so that the
@@ -801,6 +920,26 @@ fn to_fee_rate(sat_per_vb: f64) -> Result<FeeRate> {
 /// or output has. p2mr/transaction.py reads it.
 fn address_number_key() -> ProprietaryKey {
     ProprietaryKey { prefix: b"seedsigner".to_vec(), subtype: 0, key: Vec::new() }
+}
+
+/// This prototype's own psbt field, which offers the signer some of an input's leaves.
+/// Its value is one byte: bit n offers Leaf::ALL[n]. p2mr/transaction.py reads it.
+fn signature_types_key() -> ProprietaryKey {
+    ProprietaryKey { prefix: b"seedsigner".to_vec(), subtype: 1, key: Vec::new() }
+}
+
+fn signature_types(leaves: &[Leaf]) -> Vec<u8> {
+    let bits = Leaf::ALL.iter().enumerate().filter(|(_, leaf)| leaves.contains(leaf));
+    vec![bits.fold(0u8, |mask, (n, _)| mask | 1 << n)]
+}
+
+/// The leaves that an input offers the signer: none if the field is missing or malformed.
+fn offered(input: &psbt::Input) -> Vec<Leaf> {
+    let mask = match input.proprietary.get(&signature_types_key()).map(Vec::as_slice) {
+        Some(&[mask]) => mask,
+        _ => 0,
+    };
+    Leaf::ALL.into_iter().enumerate().filter(|(n, _)| mask >> n & 1 == 1).map(|(_, leaf)| leaf).collect()
 }
 
 /// `number` counts through the export: the receive address, then the change addresses.

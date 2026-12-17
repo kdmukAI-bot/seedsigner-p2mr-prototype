@@ -2,8 +2,9 @@
 Reviews and signs a psbt that spends from a P2MRWallet.
 
 The psbt says which of the wallet's addresses each input and change output uses. The device
-derives that address from the seed and rebuilds its whole script tree. Nothing the psbt says
-about keys or scripts is trusted: it has to equal what the wallet expects. The signature hash
+derives that address from the seed and rebuilds its whole script tree. The coordinator has
+only the addresses, so the psbt names the signature options that it offers, and the signer
+sends back the script and Merkle path of the leaf that it signs for. The signature hash
 commits to the amount and script of every input (as BIP-341 does), so a lie about either one
 makes the signature invalid rather than hiding a fee.
 """
@@ -18,6 +19,7 @@ from p2mr.wallet import (
     SCHEME__SHRINCS,
     SIGHASH_ALL,
     SIGHASH_DEFAULT,
+    SIGNATURE_TYPES,
     p2mr_address,
 )
 
@@ -25,13 +27,19 @@ from p2mr.wallet import (
 # software carries leaves and signatures in proprietary fields with the prefix "p2mr". A
 # signature field is named by the public key as the script pushes it (a hybrid key whole)
 # and the leaf hash. SHRINCSnet's software has no HashCover leaves yet: the prototype
-# carries them in the same fields, one for each of a leaf's keys.
+# carries them in the same fields, one for each of a leaf's keys. The signer adds the leaf
+# that it signs for to the signed psbt.
 PSBT_LEAF_SCRIPT_PREFIX = b"\xfc\x04p2mr\x00"  # + control block -> leaf script
 PSBT_SIGNATURE_PREFIX = b"\xfc\x04p2mr\x01"  # + public key + leaf hash -> signature
 
 # PROTOTYPE FIELD, on inputs and change outputs: the number of the wallet's address, in the
 # place of a BIP-32 path. One byte for the branch, then the index in 4 bytes, little-endian.
 PSBT_ADDRESS_NUMBER = b"\xfc\x0aseedsigner\x00"
+
+# PROTOTYPE FIELD, on inputs: the signature options that the coordinator offers. One byte,
+# with a bit for each option in the order of SIGNATURE_TYPES: bit 0 for SHRINCS, bit 7 for
+# HashCover secp256k1.
+PSBT_SIGNATURE_TYPES = b"\xfc\x0aseedsigner\x01"
 
 # Bitcoin Core's default minimum, in sats per 1000 vbytes. Nodes don't relay anything
 # lower.
@@ -52,10 +60,6 @@ class P2MRNotOurChangeError(P2MRError):
 
 class P2MRMissingAmountError(P2MRError):
     """An input doesn't include the output that it spends."""
-
-
-class P2MRUnexpectedLeafError(P2MRError):
-    """The psbt supplies a spending script that is not one of ours. Treat as an attack."""
 
 
 class P2MRUnsupportedSighashError(P2MRError):
@@ -101,6 +105,21 @@ def address_number(scope):
     if len(value) != 5 or value[0] not in (BRANCH__RECEIVE, BRANCH__CHANGE):
         raise P2MRError("Malformed address number")
     return value[0], int.from_bytes(value[1:], "little")
+
+
+def signature_types_value(signature_types):
+    """The value of a PSBT_SIGNATURE_TYPES field that offers these options."""
+    return bytes([sum(1 << n for n, t in enumerate(SIGNATURE_TYPES) if t in signature_types)])
+
+
+def offered_signature_types(scope):
+    """The signature options that a psbt input offers, in the wallet's order."""
+    value = scope.unknown.get(PSBT_SIGNATURE_TYPES)
+    if value is None:
+        return []
+    if len(value) != 1:
+        raise P2MRError("Malformed signature types")
+    return [t for n, t in enumerate(SIGNATURE_TYPES) if value[0] >> n & 1]
 
 
 def op_return_data(script_pubkey):
@@ -173,7 +192,7 @@ class P2MRTransaction:
             self._addresses.append(address)
             self._amounts.append(utxo.value)
 
-            on_this_input = self._offered_signature_types(i, inp, address)
+            on_this_input = offered_signature_types(inp)
             offered = on_this_input if offered is None else [t for t in offered if t in on_this_input]
 
         # In the wallet's order. A coordinator that offers one leaf has made the choice;
@@ -191,18 +210,6 @@ class P2MRTransaction:
         if out.script_pubkey != address.script_pubkey:
             raise P2MRNotOurChangeError(f"Output {i}")
         return address
-
-    def _offered_signature_types(self, i, inp, address):
-        ours = dict((leaf.control_block, leaf) for leaf in address.leaves)
-        offered = []
-        for key, script in inp.unknown.items():
-            if not key.startswith(PSBT_LEAF_SCRIPT_PREFIX):
-                continue
-            leaf = ours.get(key[len(PSBT_LEAF_SCRIPT_PREFIX):])
-            if leaf is None or leaf.script != script:
-                raise P2MRUnexpectedLeafError(f"Input {i}")
-            offered.append(leaf.signature_type)
-        return [leaf.signature_type for leaf in address.leaves if leaf.signature_type in offered]
 
     def _leaf(self, signature_type):
         """The leaf of that type. Every address's has the same sizes and schemes."""
@@ -251,8 +258,9 @@ class P2MRTransaction:
 
     def sign(self, signature_type, progress=None):
         """
-        Signs every input. Returns a new psbt with the signatures and nothing else that the
-        coordinator already has, to keep the QR code small.
+        Signs every input. Returns a new psbt with the signatures, and the script and Merkle
+        path (control block) of the leaf that each input spends through: the coordinator
+        has only the addresses. It holds nothing else, to keep the QR code small.
 
         One scheme at a time, weakest first, for every input: a hybrid's later parts sign
         the earlier ones, which are all there by then. progress is called with the scheme's
@@ -277,16 +285,14 @@ class P2MRTransaction:
                         step, (1000 * done + permille) // count
                     )
                 item = leaves[i].items[n]
-                sig = self._addresses[i].sign(
-                    scheme, signed_parts[i][n], os.urandom(32), item.shrincs_context, on_progress
-                )
+                sig = item.signer(scheme).sign(signed_parts[i][n], os.urandom(32), item.shrincs_context, on_progress)
                 signed_parts[i][n] += sig
             if progress:
                 progress(step, 1000)
 
         signed = PSBT(self.tx)
         for i, leaf in enumerate(leaves):
-            fields = {}
+            fields = {PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block: leaf.script}
             for item, parts in zip(leaf.items, signed_parts[i]):
                 sig = parts[hash_size:]
                 if item.hash_type != SIGHASH_DEFAULT:

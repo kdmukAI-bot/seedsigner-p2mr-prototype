@@ -13,11 +13,19 @@ use bdk_wallet::{p2mr::p521, shrincs::scheme as shrincs};
 use bip39::Mnemonic;
 use crypto_bigint::{Encoding, NonZero, U1024, U512};
 
-/// The same number as the signer exports.
-pub const EXPORTED_CHANGE_ADDRESSES: usize = 3;
+use crate::{AddressKeys, Leaf, LeafKeys, Tree};
+
+/// The page starts a test key's wallet with fewer change addresses than the signer
+/// exports, since each takes a while to derive. It makes more as they are used up.
+pub const TEST_KEY_CHANGE_ADDRESSES: usize = 3;
 
 /// The first label of every address's keys
 const ROOT: &[u8] = b"SeedSigner P2MR prototype";
+
+/// The last label of each key: its scheme
+const SHRINCS: &[u8] = b"SHRINCS";
+const P521: &[u8] = b"P-521";
+const SECP256K1: &[u8] = b"secp256k1";
 
 /// The depth of each SHRINCS key's stateful tree, as in p2mr/wallet.py. The SHRINCS BIP
 /// forbids depth 0, and depth 1 is the smallest tree that it allows. The prototype signs
@@ -44,75 +52,100 @@ fn hmac(key: &[u8], message: &[u8]) -> [u8; 64] {
     Hmac::from_engine(engine).to_byte_array()
 }
 
-/// 32 bytes of key material for a path of labels, as SLIP-21 derives symmetric keys
-fn key_material(seed: &[u8; 64], path: &[&[u8]], name: &[u8]) -> [u8; 32] {
+/// The 32 bytes of key material for one key of an address, as SLIP-21 derives symmetric
+/// keys. `number` counts through the export: the receive address, then the change
+/// addresses. `leaf` is the leaf that has a key of its own, or None for the shared keys
+/// of the leaves that need a SHRINCS signature.
+fn key_material(seed: &[u8; 64], number: usize, leaf: Option<Leaf>, scheme: &[u8]) -> [u8; 32] {
+    let mut labels: Vec<Vec<u8>> = match number {
+        0 => vec![ROOT.to_vec(), b"0".to_vec()],
+        _ => vec![ROOT.to_vec(), b"change".to_vec(), (number - 1).to_string().into_bytes()],
+    };
+    labels.extend(leaf.map(|leaf| leaf.name().as_bytes().to_vec()));
+    labels.push(scheme.to_vec());
     let mut node = hmac(b"Symmetric key seed", seed);
-    for label in path.iter().copied().chain([name]) {
-        node = hmac(&node[..32], &[b"\0", label].concat());
+    for label in labels {
+        node = hmac(&node[..32], &[b"\0", label.as_slice()].concat());
     }
     node[32..].try_into().unwrap()
 }
 
-/// The labels that lead to an address's keys. `number` counts through the export: the
-/// receive address, then the change addresses.
-fn address_path(number: usize) -> Vec<Vec<u8>> {
-    match number {
-        0 => vec![ROOT.to_vec(), b"0".to_vec()],
-        _ => vec![ROOT.to_vec(), b"change".to_vec(), (number - 1).to_string().into_bytes()],
-    }
-}
-
 /// What the signer's "Export wallet" shows for this seed phrase, with any number of change
-/// addresses.
+/// addresses: each address's Merkle root.
 pub fn export(mnemonic: &Mnemonic, change_addresses: usize) -> Result<String> {
     let seed = mnemonic.to_seed_normalized("");
-    let addresses = (0..=change_addresses)
-        .map(|number| public_keys(&seed, &address_path(number)))
+    let roots = (0..=change_addresses)
+        .map(|number| {
+            let tree = Tree::new(&keys_of(&seed, number)?);
+            Ok(tree.script_pubkey.as_bytes()[2..].to_upper_hex_string())
+        })
         .collect::<Result<Vec<_>>>()?;
-    Ok(format!("{}{}", crate::EXPORT_PREFIX, addresses.join("/")))
+    Ok(format!("{}{}", crate::EXPORT_PREFIX, roots.join("/")))
 }
 
-/// The secp256k1 key pair of one address, for the page's own signatures with a test key.
-pub fn secp256k1_keypair(mnemonic: &Mnemonic, number: usize) -> Result<Keypair> {
-    let secret = secp256k1_secret_key(&mnemonic.to_seed_normalized(""), &address_path(number))?;
+/// The public keys of one address.
+pub(crate) fn address_keys(mnemonic: &Mnemonic, number: usize) -> Result<AddressKeys> {
+    keys_of(&mnemonic.to_seed_normalized(""), number)
+}
+
+/// The key pair of one address's HashCover secp256k1 leaf, for the page's own signatures
+/// with a test key.
+pub(crate) fn hashcover_secp256k1_keypair(mnemonic: &Mnemonic, number: usize) -> Result<Keypair> {
+    let seed = mnemonic.to_seed_normalized("");
+    let secret = secp256k1_secret_key(&key_material(&seed, number, Some(Leaf::HashCoverSecp256k1), SECP256K1))?;
     Ok(Keypair::from_secret_key(&Secp256k1::signing_only(), &secret))
 }
 
-/// 512 bits modulo the 256-bit order, plus 1: the bias is negligible
-fn secp256k1_secret_key(seed: &[u8; 64], path: &[Vec<u8>]) -> Result<SecretKey> {
-    let path: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
-    let material = key_material(seed, &path, b"secp256k1");
-    let wide = U512::from_be_slice(&hmac(&material, b"0"));
+fn keys_of(seed: &[u8; 64], number: usize) -> Result<AddressKeys> {
+    let material = |leaf, scheme| key_material(seed, number, leaf, scheme);
+    let none = LeafKeys::default();
+    Ok(AddressKeys {
+        shared: LeafKeys {
+            shrincs: shrincs_key(&material(None, SHRINCS))?,
+            p521: p521_key(&material(None, P521))?,
+            secp256k1: secp256k1_key(&material(None, SECP256K1))?,
+        },
+        p521: LeafKeys { p521: p521_key(&material(Some(Leaf::P521), P521))?, ..none.clone() },
+        p521_secp256k1: LeafKeys {
+            p521: p521_key(&material(Some(Leaf::P521Secp256k1), P521))?,
+            secp256k1: secp256k1_key(&material(Some(Leaf::P521Secp256k1), SECP256K1))?,
+            ..none.clone()
+        },
+        hashcover_secp256k1: LeafKeys {
+            secp256k1: secp256k1_key(&material(Some(Leaf::HashCoverSecp256k1), SECP256K1))?,
+            ..none
+        },
+    })
+}
+
+fn shrincs_key(material: &[u8; 32]) -> Result<Vec<u8>> {
+    let seed: [u8; 48] = hmac(material, b"seed")[..48].try_into()?;
+    let (_, key) =
+        shrincs::keygen(&seed, shrincs::Structure::unbalanced(SHRINCS_TREE_DEPTH)).map_err(|e| anyhow!("{e}"))?;
+    Ok(key.to_bytes().to_vec())
+}
+
+/// 1024 bits modulo the order minus 1, plus 1: the bias is negligible
+fn p521_key(material: &[u8; 32]) -> Result<Vec<u8>> {
+    let wide = U1024::from_be_slice(&[hmac(material, b"0"), hmac(material, b"1")].concat());
+    let order_minus_1 = NonZero::new(ORDER.wrapping_sub(&U1024::ONE)).unwrap();
+    let secret = wide.rem(&order_minus_1).wrapping_add(&U1024::ONE).to_be_bytes();
+    let key = p521::SecretKey::from_slice(&secret[128 - 66..]).map_err(|e| anyhow!("{e}"))?.public_key();
+    Ok(key.to_bytes().to_vec())
+}
+
+/// 512 bits modulo the order minus 1, plus 1: the bias is negligible
+fn secp256k1_secret_key(material: &[u8; 32]) -> Result<SecretKey> {
+    let wide = U512::from_be_slice(&hmac(material, b"0"));
     let order_minus_1 = NonZero::new(SECP256K1_ORDER.wrapping_sub(&U512::ONE)).unwrap();
     let secret = wide.rem(&order_minus_1).wrapping_add(&U512::ONE).to_be_bytes();
     Ok(SecretKey::from_slice(&secret[64 - 32..])?)
 }
 
-/// The SHRINCS key, the P-521 key, and the x-only secp256k1 key of one address, as hex.
-fn public_keys(seed: &[u8; 64], labels: &[Vec<u8>]) -> Result<String> {
-    let path: Vec<&[u8]> = labels.iter().map(Vec::as_slice).collect();
-    let path = path.as_slice();
-    let material = key_material(seed, path, b"SHRINCS");
-    let shrincs_seed: [u8; 48] = hmac(&material, b"seed")[..48].try_into()?;
-    let (_, shrincs_key) = shrincs::keygen(&shrincs_seed, shrincs::Structure::unbalanced(SHRINCS_TREE_DEPTH))
-        .map_err(|e| anyhow!("{e}"))?;
-
-    let material = key_material(seed, path, b"P-521");
-    let wide = U1024::from_be_slice(&[hmac(&material, b"0"), hmac(&material, b"1")].concat());
-    let order_minus_1 = NonZero::new(ORDER.wrapping_sub(&U1024::ONE)).unwrap();
-    let secret = wide.rem(&order_minus_1).wrapping_add(&U1024::ONE).to_be_bytes();
-    let p521_key = p521::SecretKey::from_slice(&secret[128 - 66..])
-        .map_err(|e| anyhow!("{e}"))?
-        .public_key();
-
-    let secp256k1_key = secp256k1_secret_key(seed, labels)?.x_only_public_key(&Secp256k1::signing_only()).0;
-
-    Ok(format!(
-        "{}{}{}",
-        shrincs_key.to_bytes().to_upper_hex_string(),
-        p521_key.to_bytes().to_upper_hex_string(),
-        secp256k1_key.serialize().to_upper_hex_string()
-    ))
+/// The x-only public key
+fn secp256k1_key(material: &[u8; 32]) -> Result<Vec<u8>> {
+    let key = secp256k1_secret_key(material)?.x_only_public_key(&Secp256k1::signing_only()).0;
+    Ok(key.serialize().to_vec())
 }
 
 /// The digits of a SeedQR: each word's place in the list, as four digits.

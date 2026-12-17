@@ -45,7 +45,7 @@ SEED = bytes.fromhex(
     "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1"
     "9a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"
 )
-ADDRESS = "tb1zlvzm2q4394xxxg25uc7hssf55cdztlnffze40mlujsp88n6hqt9qmwptvl"
+ADDRESS = "tb1zftr5gv9rqup5v3azm8vcyejcwkyy7c5akdxeeekkqjgr0vr4w3ks3wha34"
 DESTINATION = Script(b"\x00\x14" + b"\x07" * 20)
 RECEIVE_0 = (BRANCH__RECEIVE, 0)
 CHANGE_0 = (BRANCH__CHANGE, 0)
@@ -81,9 +81,9 @@ def make_psbt(amounts=(100000,), spend=40000, change=59000, leaves=ALL_LEAVES, i
     for inp, amount, owner in zip(psbt.inputs, amounts, owners):
         inp.witness_utxo = TransactionOutput(amount, owner.script_pubkey)
         inp.unknown = number(owner)
-        for i in leaves:
-            leaf = owner.leaves[i]
-            inp.unknown[transaction.PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block] = leaf.script
+        if leaves:
+            offered = [ALL_TYPES[i] for i in leaves]
+            inp.unknown[transaction.PSBT_SIGNATURE_TYPES] = transaction.signature_types_value(offered)
     # As the device gets it: parsed from bytes
     return PSBT.parse(psbt.serialize())
 
@@ -136,14 +136,33 @@ def read_script_vector(comment):
     return vec, tx, prevout
 
 
+def leaf_keys(address):
+    """Each leaf's public keys, one for each scheme that signs for it."""
+    return [[s.pubkey for item in leaf.items for s in item.signers] for leaf in address.leaves]
+
+
 def test_addresses():
     assert wallet().get(*RECEIVE_0).encode() == ADDRESS, wallet().get(*RECEIVE_0).encode()
     numbers = [(branch, index) for branch in (BRANCH__RECEIVE, BRANCH__CHANGE) for index in range(3)]
     addresses = [wallet().get(*n) for n in numbers]
     assert len(set(a.encode() for a in addresses)) == 6
-    assert len(set(a.shrincs_pubkey for a in addresses)) == 6
-    assert len(set(a.p521_pubkey for a in addresses)) == 6
-    assert len(set(a.secp256k1_pubkey for a in addresses)) == 6
+    # Seven keys in each address, and no address shares one with another
+    keys = [key for a in addresses for keys in leaf_keys(a) for key in keys]
+    assert len(set(keys)) == 6 * 7
+
+
+def test_keys_of_each_leaf():
+    """
+    The leaves that need no SHRINCS signature share no key with any other leaf. The others
+    share one key for each scheme.
+    """
+    keys = leaf_keys(wallet().get(*RECEIVE_0))
+    without_shrincs = [3, 4, 7]
+    for n in without_shrincs:
+        others = [key for m, leaf in enumerate(keys) if m != n for key in leaf]
+        assert not [key for key in keys[n] if key in others], ALL_TYPES[n]
+    shared = set(key for n, leaf in enumerate(keys) if n not in without_shrincs for key in leaf)
+    assert len(shared) == 3
 
 
 def test_derives_only_what_it_needs():
@@ -153,19 +172,25 @@ def test_derives_only_what_it_needs():
     P2MRTransaction(make_psbt(amounts=(50000, 50000)), fresh)
     assert len(calls) == 2
     fresh.export()
-    assert len(calls) == 4
+    assert len(calls) == 11
     fresh.export()
-    assert len(calls) == 4
+    assert len(calls) == 11
 
 
 def test_export():
-    """Every character has to fit a QR code's alphanumeric mode."""
+    """
+    The addresses' Merkle roots and no public keys. Every character has to fit a QR code's
+    alphanumeric mode.
+    """
     text = wallet().export()
-    assert text.startswith("P2MR:") and len(text) == 1176, len(text)
+    assert text.startswith("P2MR:") and len(text) == 719, len(text)
     assert all(c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" for c in text)
-    keys = [bytes.fromhex(part) for part in text[5:].split("/")]
-    addresses = [wallet().get(*n) for n in (RECEIVE_0, CHANGE_0, CHANGE_1, (BRANCH__CHANGE, 2))]
-    assert keys == [a.shrincs_pubkey + a.p521_pubkey + a.secp256k1_pubkey for a in addresses]
+    roots = [bytes.fromhex(part) for part in text[5:].split("/")]
+    addresses = [wallet().get(*RECEIVE_0)] + [wallet().get(BRANCH__CHANGE, i) for i in range(10)]
+    assert roots == [a.script_pubkey.data[2:] for a in addresses]
+    for address in addresses:
+        for keys in leaf_keys(address):
+            assert not [key for key in keys if key.hex().upper() in text]
 
 
 def test_sighash_matches_the_node():
@@ -238,16 +263,20 @@ def test_sighash_matches_the_node():
 def test_leaves():
     """The scripts, and a tree whose control blocks lead to the address's root."""
     address = wallet().get(*RECEIVE_0)
-    S, P, X = address.shrincs_pubkey, address.p521_pubkey, address.secp256k1_pubkey
+    keys = leaf_keys(address)
+    # Each leaf's keys, weakest first
+    X, P, S = keys[2]
+    (P1,), (X2, P2), (X3,) = keys[3], keys[4], keys[7]
+    assert S == address.shrincs_key.pubkey
     assert [leaf.script for leaf in address.leaves] == [
         b"\x31\x01" + S + b"\xac",
         b"\x4c\x73\x03" + S + P + b"\xac",
         b"\x4c\x93\x07" + S + P + X + b"\xac",
-        b"\x42" + P + b"\xac",
-        b"\x4c\x62" + P + X + b"\xac",
+        b"\x42" + P1 + b"\xac",
+        b"\x4c\x62" + P2 + X2 + b"\xac",
         b"\x30" + S + b"\xd2",
         b"\x20" + X + b"\xad\x30" + S + b"\xd2",
-        b"\x20" + X + b"\xac",
+        b"\x20" + X3 + b"\xac",
     ]
     assert [leaf.version for leaf in address.leaves] == [0xC2] * 3 + [0xC4] * 2 + [0xC0] * 3
     assert [leaf.signature_type for leaf in address.leaves] == ALL_TYPES
@@ -310,39 +339,49 @@ def test_offered_types():
     raises(transaction.P2MRNoSignatureTypeError, P2MRTransaction, make_psbt(leaves=()), wallet())
     # A type has to be offered on every input
     psbt = make_psbt(amounts=(50000, 50000))
-    leaf = wallet().get(*RECEIVE_0).leaves[0]
-    del psbt.inputs[1].unknown[transaction.PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block]
+    psbt.inputs[1].unknown[transaction.PSBT_SIGNATURE_TYPES] = transaction.signature_types_value(ALL_TYPES[1:])
     tx = P2MRTransaction(psbt, wallet())
     assert tx.signature_types == ALL_TYPES[1:]
     raises(transaction.P2MRNoSignatureTypeError, tx.sign, SIGNATURE_TYPE__SHRINCS)
+    for value in (b"", b"\xff\xff"):
+        psbt = make_psbt()
+        psbt.inputs[0].unknown[transaction.PSBT_SIGNATURE_TYPES] = value
+        raises(transaction.P2MRError, P2MRTransaction, psbt, wallet())
+    # The coordinator has no scripts to offer. Any that a psbt has don't count as offers.
+    psbt = make_psbt(leaves=(3,))
+    for leaf in wallet().get(*RECEIVE_0).leaves:
+        psbt.inputs[0].unknown[transaction.PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block] = leaf.script
+    assert P2MRTransaction(psbt, wallet()).signature_types == [SIGNATURE_TYPE__P521]
 
 
 def finish(tx, signed, signature_type):
-    """Builds the final transaction as a coordinator would, checking each signature."""
+    """
+    Builds the final transaction as a coordinator would, from the leaf that the signer sent
+    back, and checks each signature.
+    """
     final = Transaction.parse(tx.tx.serialize())
     for i, inp in enumerate(signed.inputs):
         address = tx.wallet.find(tx.psbt.inputs[i].witness_utxo.script_pubkey)
-        keys = {
-            SCHEME__SHRINCS: address.shrincs_pubkey,
-            SCHEME__P521: address.p521_pubkey,
-            SCHEME__SECP256K1: address.secp256k1_pubkey,
-        }
         leaf = address.leaf(signature_type)
-        # One field for each witness item. MicroPython's dicts keep no order, so the
-        # fields can come in any.
+        # The leaf's script under its control block, then one field for each witness item.
+        # MicroPython's dicts keep no order, so the fields can come in any.
+        leaf_field = transaction.PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block
         fields = [transaction.PSBT_SIGNATURE_PREFIX + item.key + leaf.hash for item in leaf.items]
-        assert sorted(inp.unknown) == sorted(fields)
+        assert sorted(inp.unknown) == sorted(fields + [leaf_field])
+        assert inp.unknown[leaf_field] == leaf.script
         sigs = [inp.unknown[field] for field in fields]
         for item, sig in zip(leaf.items, sigs):
             assert len(sig) == item.size
+            keys = dict((signer.scheme, signer.pubkey) for signer in item.signers)
             rest = verify_parts(item.schemes, keys, tx.sighash(i, leaf, item), sig, item.shrincs_context)
             assert rest == (bytes([item.hash_type]) if item.hash_type else b"")
         if signature_type == SIGNATURE_TYPE__HASHCOVER_SHRINCS:
             # The Delving design's SHRINCS leaf, with its own message and context, does not
             # take HashCover's signature
             other = address.leaf(SIGNATURE_TYPE__SHRINCS)
-            assert not native.shrincs_verify(address.shrincs_pubkey, tx.sighash(i, other, other.items[0]), sigs[0], b"")
-        final.vin[i].witness.items = sigs + [leaf.script, leaf.control_block]
+            S = address.shrincs_key.pubkey
+            assert not native.shrincs_verify(S, tx.sighash(i, other, other.items[0]), sigs[0], b"")
+        final.vin[i].witness.items = sigs + [inp.unknown[leaf_field], leaf_field[len(transaction.PSBT_LEAF_SCRIPT_PREFIX):]]
     return final
 
 
@@ -356,7 +395,8 @@ def test_sign():
             for inp in signed.inputs:
                 assert inp.witness_utxo is None
             # Every input gets its own signatures
-            sigs = [sig for inp in signed.inputs for sig in inp.unknown.values()]
+            prefix = transaction.PSBT_SIGNATURE_PREFIX
+            sigs = [sig for inp in signed.inputs for key, sig in inp.unknown.items() if key.startswith(prefix)]
             assert len(set(sigs)) == len(sigs)
             final = finish(tx, signed, signature_type)
             # The size that the review screens use is exact
@@ -420,15 +460,6 @@ def test_refusals():
     psbt = make_psbt()
     psbt.inputs[0].witness_utxo = None
     raises(transaction.P2MRMissingAmountError, P2MRTransaction, psbt, wallet())
-
-    # A script that is not ours, and our script under a control block that is not ours
-    leaf = wallet().get(*RECEIVE_0).leaves[0]
-    psbt = make_psbt()
-    psbt.inputs[0].unknown[transaction.PSBT_LEAF_SCRIPT_PREFIX + leaf.control_block] = other.leaves[0].script
-    raises(transaction.P2MRUnexpectedLeafError, P2MRTransaction, psbt, wallet())
-    psbt = make_psbt()
-    psbt.inputs[0].unknown[transaction.PSBT_LEAF_SCRIPT_PREFIX + other.leaves[0].control_block] = leaf.script
-    raises(transaction.P2MRUnexpectedLeafError, P2MRTransaction, psbt, wallet())
 
     for sighash_type in (0x02, 0x03, 0x81, 0x83):
         psbt = make_psbt()

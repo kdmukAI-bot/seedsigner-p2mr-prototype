@@ -7,11 +7,12 @@ several processes, in turn, and the board's temperature is checked between proce
     .venv/bin/python scripts/pi_timing.py [HOST [PROCESSES [RUNS]]]
 
 The defaults are seedsigner, 3, and 3. Cases: an address derivation under the "Deriving
-keys..." spinner; SHRINCS with the progress bar, on the GPU and on the ARM (P2MR_GPU=0);
-SHRINCS on a still screen, both ways; and P-521 on its still screen. "other threads" is
-the processor time that the rest of the process used meanwhile: almost all of it is the
-display thread drawing the screen. For the progress bar, it also gives the share of the
-time gone when the bar shows 25, 50, and 75%.
+keys..." spinner; the wallet's export (every address in it) under the same spinner;
+SHRINCS with the progress bar, on the GPU and on the ARM (P2MR_GPU=0); SHRINCS on a still
+screen, both ways; and P-521 on its still screen. "other threads" is the processor time
+that the rest of the process used meanwhile: almost all of it is the display thread
+drawing the screen. For the progress bar, it also gives the share of the time gone when
+the bar shows 25, 50, and 75%.
 
 Needs scripts/deploy_pi.sh first. The app is started again at the end.
 """
@@ -77,6 +78,7 @@ def shrincs(callback):
 keypair = native.p521_keypair(native.p521_seckey(bytes(range(128))))
 for i in range(RUNS):
     run("derive", lambda: P2MRWallet(bytes([i]) * 64).get(BRANCH__RECEIVE, 0), "Deriving keys...")
+    run("export", lambda: P2MRWallet(bytes([i + 100]) * 64).export(), "Deriving keys...")
     run("shrincs-bar-gpu", shrincs(bar_progress()), "Signing with SHRINCS...", True, 0)
     run("shrincs-bar-arm", shrincs(bar_progress()), "Signing with SHRINCS...", False, 0)
     run("shrincs-still-gpu", shrincs(None), "Signing with SHRINCS...", True, None, False)

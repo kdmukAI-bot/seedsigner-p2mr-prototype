@@ -59,21 +59,21 @@ that its `tools/wasm/build.sh` makes. `coordinator.wasm` is built from `coordina
 
 ## Addresses
 
-Every address has its own SHRINCS, P-521, and secp256k1 keys, and the change from each payment
-goes to a change address that has not been used before. An address is a tree of eight leaves,
-one for each signature option, and any one of them can spend. S, P, and X are the address's
-SHRINCS, P-521, and x-only secp256k1 keys:
+Every address has its own keys. The change from each payment goes to a new change address. An
+address is a tree of eight leaves, one for each signature option, and any one of them can spend.
+S, P, and X are the SHRINCS, P-521, and x-only secp256k1 keys of the five leaves that need a
+SHRINCS signature. P1, P2, X2, and X3 each belong to one leaf alone:
 
 | Option | Leaf version | Script | Signatures in the witness |
 |---|---|---|---|
 | SHRINCS | `0xc2` | `<0x01 S> OP_CHECKSIG` | 5,778 bytes |
 | SHRINCS + P-521 | `0xc2` | `<0x03 S P> OP_CHECKSIG` | 5,910 bytes |
 | SHRINCS + P-521 + secp256k1 | `0xc2` | `<0x07 S P X> OP_CHECKSIG` | 5,974 bytes |
-| P-521 | `0xc4` | `<P> OP_CHECKSIG` | 132 bytes |
-| P-521 + secp256k1 | `0xc4` | `<P X> OP_CHECKSIG` | 196 bytes |
+| P-521 | `0xc4` | `<P1> OP_CHECKSIG` | 132 bytes |
+| P-521 + secp256k1 | `0xc4` | `<P2 X2> OP_CHECKSIG` | 196 bytes |
 | HashCover SHRINCS | `0xc0` | `<S> OP_CHECKSHRINCS` | 5,777 bytes |
 | HashCover SHRINCS + secp256k1 | `0xc0` | `<X> OP_CHECKSIGVERIFY <S> OP_CHECKSHRINCS` | 5,841 bytes, in two witness items |
-| HashCover secp256k1 | `0xc0` | `<X> OP_CHECKSIG` | 64 bytes |
+| HashCover secp256k1 | `0xc0` | `<X3> OP_CHECKSIG` | 64 bytes |
 
 The first five are the Delving design's, and have no name of their own; the last three are
 HashCover's. A stateless SHRINCS signature is always 5,777 bytes, a P-521 one 132, and a
@@ -86,21 +86,39 @@ before it signs. The `0xc2` leaf version adds a hash type byte, which it require
   signs the transaction alone.
 
 The tree is balanced, with every leaf three levels down, so every option's spend carries the
-same Merkle path and the options' sizes compare directly. Every leaf with a SHRINCS key uses the
-same one, at the SHRINCS BIP's smallest allowed depth (1), and likewise for P-521 and secp256k1.
-No signature can stand in for another option's: each signs a message that commits to its own
-leaf and key version, and SHRINCS signs under a context of its leaf version's own. The signer
-signs SHRINCS only statelessly. [docs/knowledge/hashcover-signing.md](docs/knowledge/hashcover-signing.md)
-and [docs/knowledge/hybrid-signatures.md](docs/knowledge/hybrid-signatures.md) have the details.
+same Merkle path and the options' sizes compare directly. S is at the SHRINCS BIP's smallest
+allowed depth (1), and the signer signs with it only statelessly. No signature can stand in for
+another option's: each signs a message that commits to its own leaf and key version, and
+SHRINCS signs under a context of its leaf version's own.
 
-There is no xpub for these keys, so two parts of this are the prototype's own:
+The three leaves without SHRINCS have keys of their own because a spend shows its leaf's script,
+and with it the leaf's keys. Suppose the P-521 leaf used P. A spend through a hybrid leaf would
+then show P. Someone who can break P-521 could then spend the address's other coins through the
+P-521 leaf, with no SHRINCS signature at all. Seeing S, P, or X gets no one past SHRINCS, so the
+five leaves that need a SHRINCS signature share them.
+[docs/knowledge/hashcover-signing.md](docs/knowledge/hashcover-signing.md) and
+[docs/knowledge/hybrid-signatures.md](docs/knowledge/hybrid-signatures.md) have the details.
 
-- **The export** has the public keys of the first receive address and of three change addresses,
-  as `P2MR:` and then, for each address, the SHRINCS, P-521, and secp256k1 keys in hex, with `/`
-  between addresses. It is 1,176 characters, which fits in one QR code.
+There is no xpub for these keys, so three parts of this are the prototype's own:
+
+- **The export** has the first receive address and ten change addresses. It is `P2MR:` and then
+  each address's Merkle root in hex, with `/` between them: 719 characters, which fit in one QR
+  code. It has no public keys, and the coordinator can't derive any key or address from it. The
+  coordinator knows the shape of every tree, so it can still work out each option's fee. Public
+  keys would not give the coordinator any more addresses. Each address has a SHRINCS key of its
+  own, and SHRINCS has no xpub, so the SeedSigner would have to send every one of those keys. A
+  SHRINCS public key is also bigger than a root: 48 bytes against 32. Without public keys, the
+  coordinator learns a leaf's keys only when a spend through that leaf reveals them. In return,
+  the coordinator can't check that a root really comes from the tree it expects. The signer
+  still catches a wrong root, because it derives each address from the seed.
 - **A psbt field** on each input and change output says which address it uses (the proprietary
   prefix `seedsigner`, subtype 0, then one byte for receive or change and a 4-byte index). The
   signer derives that address from the seed and refuses the transaction if it doesn't match.
+- **Another psbt field** on each input says which options the coordinator offers (subtype 1,
+  then one byte with bit n set for the nth option in the table above). The signer adds the
+  script of the leaf that it signed for, under the leaf's control block, in SHRINCSnet's field
+  for leaf scripts. The coordinator builds the witness from them, once it has checked that the
+  control block leads to the address's root. Until then, it has seen none of the leaf's keys.
 
 ## Signing on the SeedSigner
 
@@ -205,8 +223,8 @@ The signing times here and in `docs/ux-proposal.md` come from these scripts, whi
 board before each boot's runs:
 
 ```bash
-# Deriving an address with and without the spinner, and SHRINCS signing with and without
-# the progress bar (3 boots)
+# Deriving an address with and without the spinner, the export behind the spinner, and
+# SHRINCS signing with and without the progress bar (3 boots)
 .venv/bin/python scripts/time_boots.py $PORT 3
 
 # SHRINCS key generation and signing, without the progress bar, and the parts of an address
@@ -222,7 +240,8 @@ For a Pi Zero W with the usual display and buttons. The app is the same as the E
 CPython. SHRINCS signs and makes keys on the Pi's GPU (the VideoCore IV's QPUs), and on the ARM
 alone when the GPU is not there or fails; both give the same keys and signatures. In the app,
 SHRINCS signing takes about 0.38 s on the GPU with the progress bar (2.9 s on the ARM alone),
-P-521 signing about 56 ms, and an address's keys about 0.12 s
+and P-521 signing about 56 ms. An address takes about 0.2 s to derive, so the export's eleven
+addresses take about 2.2 s
 ([docs/knowledge/pi-zero-w-gpu-key-generation.md](docs/knowledge/pi-zero-w-gpu-key-generation.md)).
 
 GitHub builds a SeedSigner OS dev image with the prototype as its app whenever something that
@@ -290,7 +309,7 @@ serve the `web/` folder.
   coins of random sizes, and prepares a payment. The SeedSigner scans the key and the payment,
   and signs.
 - **Step by step:** the SeedSigner exports its wallet, from a seed of its own or from a test key
-  that the page made. The page gets only the public keys.
+  that the page made. The page gets only the addresses and none of the keys.
 
 Either way, the page scans the signed transaction, checks it, and broadcasts it. Payments are for
 a random amount (10,000 to 50,000 sats) and go to a random address, unless you enter others.
@@ -322,9 +341,9 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
 - **Camera:** browsers allow it only over HTTPS. `scripts/web.sh` uses a self-signed
   certificate, so the browser warns about it once. Safari on an iPhone may refuse the camera
   even so.
-- **Change:** for a test key, the page makes as many change addresses as it needs. For any other
-  seed, it has only the three that the SeedSigner exports, so it stops after three payments with
-  change.
+- **Change:** for a test key, the page makes change addresses as it needs them, three at a time.
+  For any other seed, it has only the ten that the SeedSigner exports, so it stops after ten
+  payments with change.
 - **Saved wallet:** the browser remembers the test key, the wallet, and a payment that waits for
   its signature, until "Start over". Addresses change between versions of the prototype, so a
   wallet that an older version saved may not open. The page then says so and offers only
@@ -362,7 +381,7 @@ docker run --rm -v "$PWD:/w" -w /w p2mr-coordinator --wallet wallet.txt --help
 
 ## Limits
 
-- One receive address for each wallet, and three change addresses in the export. A real wallet
+- One receive address for each seed, plus ten change addresses in the export. A real design
   needs a way to get more of both.
 - No stateful SHRINCS signatures or multisig.
 - SHRINCSnet's software carries P2MR leaves and signatures in psbt fields of its own (the

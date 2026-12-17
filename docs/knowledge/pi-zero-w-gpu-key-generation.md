@@ -14,7 +14,10 @@ On the Pi Zero W, one SHRINCS key (2026-12-13, the same keys byte for byte):
 |---|---|---|
 | GPU | 664 ms (slhdsa-c on the ARM) | 65 ms |
 | ARM alone (`P2MR_GPU=0`, or no `/dev/vcio`) | 664 ms | 533 ms |
-| "Deriving keys..." in the app, one address | 853 ms | 123 ms |
+| "Deriving keys..." in the app, one address with one P-521 key | 853 ms | 123 ms |
+
+An address now has three P-521 keys, and the app takes about 204 ms to derive it on the GPU
+path.
 
 The ARM-only gain comes from routing the leaves through `slh_fast.c`'s chain code (the
 ARMv6 assembly step), which a stock SeedSigner OS image runs, since its kernel has no
@@ -29,8 +32,9 @@ ARMv6 assembly step), which a stock SeedSigner OS image runs, since its kernel h
 - Each launch costs about 1 ms of mailbox call on top of its work, so fewer launches would
   save that time, but the ARM would wait longer for its first leaves. One key took 78.7 ms
   in 1 launch, 70.4 ms in 2, 67.5 ms in 4, and 66.7 ms in 8.
-- The ARM still waits for the QPUs for about 44 ms of the 65. Other ARM work, such as the
-  address's P-521 key (about 25 ms), would fit in that time, but it is a separate call.
+- The ARM still waits for the QPUs for about 44 ms of the 65. Other ARM work, such as one
+  of the address's P-521 keys (about 25 ms each), would fit in that time, but it is a
+  separate call.
 
 ## Rules
 

@@ -67,7 +67,7 @@ warning sits on that menu.
 
 | Today | With P2MR |
 |---|---|
-| Export an xpub | Export the public keys of each address, because these keys have no xpub. One receive address and three change addresses take 920 characters, which fit in one QR code. |
+| Export an xpub | Export each address, because these keys have no xpub. The export has each address's Merkle root and none of its keys. One receive address and ten change addresses take 719 characters, which fit in one QR code. |
 | Find the seed for a transaction by its fingerprint | These psbts carry no fingerprints. The user picks the seed, and SeedSigner finds out whether it fits by deriving the address. |
 | Change is checked by its derivation path | The same screen, with "change address #0" and "Address verified!". The psbt gives the number of the address, and SeedSigner derives it and compares. |
 | Address explorer, and a search when verifying an address | One receive address to show or compare. |
@@ -80,14 +80,17 @@ Measured on the Waveshare ESP32-P4 Touch LCD 4.3, in the app:
 
 | Step | Time |
 |---|---|
-| Derive the keys of one address, once for each address | 0.44 seconds |
-| Derive everything in the export | 1.4 seconds |
+| Derive the keys of one address, once for each address | 0.56 seconds |
+| Derive everything in the export (eleven addresses) | 6.2 seconds |
 | Sign one input with P-521 | 0.05 seconds |
 | Sign one input with SHRINCS | 1.6 seconds |
 
 SHRINCS runs on both cores and the chip's SHA unit, and takes 1.4 seconds without the
 progress bar. A build for one core, which leaves the other core to the display, signs in
 2.1 seconds without the bar.
+
+Both derivations run behind the "Deriving keys..." spinner. Its animation slows them down.
+On a still screen, an address takes 0.39 seconds.
 
 QR frames for one input, calculated from SeedSigner's density table:
 
@@ -107,9 +110,16 @@ avoid the QR code for large transactions.
   [signature state](https://github.com/SHRINCS/shrincs-bip/blob/main/docs/state.md) advises
   a new address, with its own SHRINCS key, for each payment. But SHRINCS has no xpub, so a
   coordinator cannot make those addresses by itself. The prototype exports one batch, which
-  runs out after three payments. A real wallet could export larger batches through the SD card,
+  runs out after ten payments. A real wallet could export larger batches through the SD card,
   or return the next change address along with each signed transaction. No standard covers
   this yet.
+- **How does the export describe its tree?** In the prototype, the coordinator and the
+  SeedSigner have the same eight-leaf tree written into their code. A real design might let
+  people choose which signature types to include. The export would then have to describe the
+  tree: each leaf's signature types and its depth. The coordinator needs both to work out
+  fees and to know which options it can offer. BIP 388's wallet policies already split a
+  descriptor into a template and a list of keys. A P2MR export could pair such a template
+  with a list of addresses instead of keys.
 - **How does the psbt name an address?** The prototype uses a field of its own where a normal
   psbt has the key's derivation path. That also needs a standard.
 - **Key derivation.** No standard says how to derive these keys from a seed phrase. The

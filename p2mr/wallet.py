@@ -1,23 +1,23 @@
 """
 The P2MR addresses that a seed controls, and the keys behind them.
 
-Every address has its own keys. None of them can be derived from an xpub, so the signer
-has to export the keys of every address that the coordinator will use. An address is a
-tree of eight leaves, any of which can spend: every signature option of the Delving
-Bitcoin design, and those of HashCover, the competing proposal that SHRINCSnet also runs.
-S, P, and X are the address's SHRINCS, P-521, and x-only secp256k1 keys.
+Every address has its own keys. An address is a tree of eight leaves, any of which can
+spend: every signature option of the Delving Bitcoin design, and those of HashCover, the
+competing proposal that SHRINCSnet also runs. S, P, and X are the SHRINCS, P-521, and
+x-only secp256k1 keys of the leaves that need a SHRINCS signature. P1, P2, X2, and X3
+belong to one leaf each.
 
     Delving design, PQC leaf version (0xc2):
         SHRINCS                         <0x01 S> OP_CHECKSIG
         SHRINCS + P-521                 <0x03 S P> OP_CHECKSIG
         SHRINCS + P-521 + secp256k1     <0x07 S P X> OP_CHECKSIG
     Delving design, ECC leaf version (0xc4):
-        P-521                           <P> OP_CHECKSIG
-        P-521 + secp256k1               <P X> OP_CHECKSIG
+        P-521                           <P1> OP_CHECKSIG
+        P-521 + secp256k1               <P2 X2> OP_CHECKSIG
     HashCover, tapscript leaf version (0xc0):
         SHRINCS                         <S> OP_CHECKSHRINCS
         SHRINCS + secp256k1             <X> OP_CHECKSIGVERIFY <S> OP_CHECKSHRINCS
-        secp256k1                       <X> OP_CHECKSIG
+        secp256k1                       <X3> OP_CHECKSIG
 
 The tree is balanced: every leaf is three levels down, so every spend carries the same
 Merkle path and the sizes of the options compare directly.
@@ -26,10 +26,17 @@ The Delving design's hybrids are one key and one signature, its parts weakest fi
 part signing the signature hash and the parts before it. HashCover has no hybrid keys: its
 hybrid is a script of two checks, and each signature signs the signature hash alone.
 
-PROTOTYPE RULE: every leaf with a SHRINCS key uses the same one, and likewise for P-521
-and secp256k1. Their signatures can't stand in for each other: each signs a message that
-commits to its own leaf and key version, and SHRINCS signs under a context of its leaf
-version's own.
+PROTOTYPE RULE: a spend shows its leaf's script, and with it the leaf's keys. Three leaves
+need no SHRINCS signature: P-521, P-521 + secp256k1, and HashCover secp256k1. Each of them
+has keys that no other leaf uses. Suppose one of them shared a key with another leaf. A
+spend through the other leaf would show that key, and someone who can break P-521 or
+secp256k1 could then spend the same coins through the leaf without SHRINCS. The leaves that
+need a SHRINCS signature share S, P, and X: showing those keys lets no one spend without
+SHRINCS. No signature can stand in for another leaf's: each signs a message that commits to
+its own leaf and key version, and SHRINCS signs under a context of its leaf version's own.
+
+The coordinator gets only the addresses (export()). None of these keys can be derived from
+an xpub, and a key that stays on the signer can't be attacked until a spend shows it.
 """
 import hmac
 
@@ -130,10 +137,10 @@ SECP256K1_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD036
 BRANCH__RECEIVE = 0
 BRANCH__CHANGE = 1
 
-# Each payment uses up one change address. More of them would make the export slower to
-# derive and its QR code harder to scan.
+# Each payment uses up one change address. More of them make the export slower: the signer
+# derives each address's keys, and its SHRINCS key takes most of that time.
 EXPORT_PREFIX = "P2MR:"
-EXPORTED_CHANGE_ADDRESSES = 3
+EXPORTED_CHANGE_ADDRESSES = 10
 
 
 def _hmac_sha512(key, msg):
@@ -174,21 +181,82 @@ def push(data):
     return bytes([OP_PUSHDATA1, len(data)]) + data
 
 
+class ShrincsKey:
+    """A SHRINCS key pair, from 32 bytes of key material."""
+    scheme = SCHEME__SHRINCS
+
+    def __init__(self, material):
+        seed = _hmac_sha512(material, b"seed")[:48]
+        # The leaves are part of every signature, so keeping them makes signing faster
+        self._seckey, self.pubkey, self._top_leaves = native.shrincs_keygen(seed, SHRINCS_TREE_DEPTH)
+
+    def sign(self, msg, rand, shrincs_context=b"", progress=None):
+        """rand is 32 random bytes, here and in the other two kinds of key."""
+        return native.shrincs_sign(self._seckey, msg, rand[:16], progress, self._top_leaves, shrincs_context)
+
+
+class P521Key:
+    """A P-521 key pair, from 32 bytes of key material."""
+    scheme = SCHEME__P521
+
+    def __init__(self, material):
+        seckey = native.p521_seckey(_hmac_sha512(material, b"0") + _hmac_sha512(material, b"1"))
+        # The keypair ends with the public key, and signing with it saves computing that
+        # again
+        self._keypair = native.p521_keypair(seckey)
+        self.pubkey = self._keypair[66:]
+
+    def sign(self, msg, rand, shrincs_context=b"", progress=None):
+        return native.p521_sign_keypair(self._keypair, msg, rand)
+
+
+class Secp256k1Key:
+    """A secp256k1 key pair, from 32 bytes of key material. Its public key is x-only."""
+    scheme = SCHEME__SECP256K1
+
+    def __init__(self, material):
+        # 512 bits modulo the 256-bit order, plus 1: the bias is negligible
+        number = int.from_bytes(_hmac_sha512(material, b"0"), "big") % (SECP256K1_ORDER - 1) + 1
+        seckey = number.to_bytes(32, "big")
+        self._keypair = secp256k1.keypair_create(seckey)
+        point = secp256k1.ec_pubkey_create(seckey)
+        # libsecp256k1's own form of the key, which its verification takes
+        self.xonly = secp256k1.xonly_pubkey_from_pubkey(point)[0]
+        self.pubkey = secp256k1.ec_pubkey_serialize(point, secp256k1.EC_COMPRESSED)[1:33]
+
+    def sign(self, msg, rand, shrincs_context=b"", progress=None):
+        # Always first in a hybrid, so it signs the signature hash alone, as BIP-340 requires
+        sig = secp256k1.schnorrsig_sign(msg, self._keypair, None, rand)
+        # The other two signers verify their own signatures; libsecp256k1 doesn't
+        if not secp256k1.schnorrsig_verify(sig, msg, self.xonly):
+            raise ValueError("Invalid secp256k1 signature")
+        return sig
+
+
 class WitnessItem:
     """
     One signature in a leaf's witness, and one signature field in the psbt.
 
-    It joins the signatures of its schemes, weakest first. Each signs the signature hash
-    and the signatures before it, then the hash type follows if it isn't SIGHASH_DEFAULT.
+    It joins the signatures of its keys, weakest first. Each signs the signature hash and
+    the signatures before it, then the hash type follows if it isn't SIGHASH_DEFAULT.
     """
-    def __init__(self, key, key_version, schemes, hash_type=SIGHASH_DEFAULT, shrincs_context=b""):
+    def __init__(self, key, key_version, signers, hash_type=SIGHASH_DEFAULT, shrincs_context=b""):
         # The public key exactly as the script pushes it, which names the psbt field
         self.key = key
         self.key_version = key_version
-        self.schemes = schemes
+        # The key pairs that sign, one for each scheme, weakest first
+        self.signers = signers
+        self.schemes = [signer.scheme for signer in signers]
         self.hash_type = hash_type
         self.shrincs_context = shrincs_context
-        self.size = sum(SCHEME_SIGNATURE_SIZE[s] for s in schemes) + (0 if hash_type == SIGHASH_DEFAULT else 1)
+        self.size = sum(SCHEME_SIGNATURE_SIZE[s] for s in self.schemes) + (0 if hash_type == SIGHASH_DEFAULT else 1)
+
+    def signer(self, scheme):
+        """The key pair that makes this scheme's part of the signature."""
+        for signer in self.signers:
+            if signer.scheme == scheme:
+                return signer
+        raise ValueError(scheme)
 
 
 class P2MRLeaf:
@@ -213,10 +281,13 @@ class P2MRLeaf:
         return sum(item.size for item in self.items)
 
 
-def pqc_leaf(signature_type, key_type, key, schemes):
-    """A leaf of the PQC leaf version, whose key begins with its type."""
-    key = bytes([key_type]) + key
-    item = WitnessItem(key, key_type, schemes, SIGHASH_ALL)
+def pqc_leaf(signature_type, key_type, keys):
+    """
+    A leaf of the PQC leaf version. Its key is the type, then the public keys strongest
+    first; the signatures go the other way, weakest first.
+    """
+    key = bytes([key_type]) + b"".join(k.pubkey for k in keys)
+    item = WitnessItem(key, key_type, list(reversed(keys)), SIGHASH_ALL)
     return P2MRLeaf(signature_type, LEAF_VERSION__PQC, push(key) + bytes([OP_CHECKSIG]), [item])
 
 
@@ -253,55 +324,43 @@ class P2MRAddress:
             path.append(b"change")
         path.append(str(index).encode())
 
-        material = derive_key_material(seed_bytes, path + [b"SHRINCS"])
-        shrincs_seed = _hmac_sha512(material, b"seed")[:48]
-        # The leaves are part of every signature, so keeping them makes signing faster
-        self._shrincs_seckey, self.shrincs_pubkey, self._shrincs_top_leaves = native.shrincs_keygen(
-            shrincs_seed, SHRINCS_TREE_DEPTH
-        )
+        def material(*labels):
+            return derive_key_material(seed_bytes, path + list(labels))
 
-        material = derive_key_material(seed_bytes, path + [b"P-521"])
-        p521_seckey = native.p521_seckey(_hmac_sha512(material, b"0") + _hmac_sha512(material, b"1"))
-        # The keypair ends with the public key, and signing with it saves computing that
-        # again
-        self._p521_keypair = native.p521_keypair(p521_seckey)
-        self.p521_pubkey = self._p521_keypair[66:]
+        # The keys of the leaves that need a SHRINCS signature
+        S = self.shrincs_key = ShrincsKey(material(b"SHRINCS"))
+        P = P521Key(material(b"P-521"))
+        X = Secp256k1Key(material(b"secp256k1"))
+        # A key of its own for each leaf that needs no SHRINCS signature: its leaf's name,
+        # then its scheme's
+        P1 = P521Key(material(SIGNATURE_TYPE__P521.encode(), b"P-521"))
+        P2 = P521Key(material(SIGNATURE_TYPE__P521_SECP256K1.encode(), b"P-521"))
+        X2 = Secp256k1Key(material(SIGNATURE_TYPE__P521_SECP256K1.encode(), b"secp256k1"))
+        X3 = Secp256k1Key(material(SIGNATURE_TYPE__HASHCOVER_SECP256K1.encode(), b"secp256k1"))
 
-        # 512 bits modulo the 256-bit order, plus 1: the bias is negligible
-        material = derive_key_material(seed_bytes, path + [b"secp256k1"])
-        number = int.from_bytes(_hmac_sha512(material, b"0"), "big") % (SECP256K1_ORDER - 1) + 1
-        secp256k1_seckey = number.to_bytes(32, "big")
-        self._secp256k1_keypair = secp256k1.keypair_create(secp256k1_seckey)
-        point = secp256k1.ec_pubkey_create(secp256k1_seckey)
-        # libsecp256k1's own form of the key, which its verification takes
-        self._secp256k1_xonly = secp256k1.xonly_pubkey_from_pubkey(point)[0]
-        self.secp256k1_pubkey = secp256k1.ec_pubkey_serialize(point, secp256k1.EC_COMPRESSED)[1:33]
-
-        S, P, X = self.shrincs_pubkey, self.p521_pubkey, self.secp256k1_pubkey
         tapscript = SHRINCS_CONTEXT[LEAF_VERSION__TAPSCRIPT]
-        hashcover_shrincs = WitnessItem(S, KEY_VERSION__HASHCOVER_SHRINCS, [SCHEME__SHRINCS], shrincs_context=tapscript)
-        hashcover_secp256k1 = WitnessItem(X, 0, [SCHEME__SECP256K1])
+        hashcover_shrincs = WitnessItem(S.pubkey, KEY_VERSION__HASHCOVER_SHRINCS, [S], shrincs_context=tapscript)
         # The order of the signing screen's choices
         self.leaves = [
-            pqc_leaf(SIGNATURE_TYPE__SHRINCS, KEY_TYPE__SHRINCS, S, [SCHEME__SHRINCS]),
-            pqc_leaf(SIGNATURE_TYPE__SHRINCS_P521, KEY_TYPE__SHRINCS_P521, S + P, [SCHEME__P521, SCHEME__SHRINCS]),
-            pqc_leaf(SIGNATURE_TYPE__SHRINCS_P521_SECP256K1, KEY_TYPE__SHRINCS_P521_SECP256K1, S + P + X, list(SCHEMES)),
+            pqc_leaf(SIGNATURE_TYPE__SHRINCS, KEY_TYPE__SHRINCS, [S]),
+            pqc_leaf(SIGNATURE_TYPE__SHRINCS_P521, KEY_TYPE__SHRINCS_P521, [S, P]),
+            pqc_leaf(SIGNATURE_TYPE__SHRINCS_P521_SECP256K1, KEY_TYPE__SHRINCS_P521_SECP256K1, [S, P, X]),
             P2MRLeaf(
                 SIGNATURE_TYPE__P521,
                 LEAF_VERSION__ECC,
-                push(P) + bytes([OP_CHECKSIG]),
-                [WitnessItem(P, 0, [SCHEME__P521])],
+                push(P1.pubkey) + bytes([OP_CHECKSIG]),
+                [WitnessItem(P1.pubkey, 0, [P1])],
             ),
             P2MRLeaf(
                 SIGNATURE_TYPE__P521_SECP256K1,
                 LEAF_VERSION__ECC,
-                push(P + X) + bytes([OP_CHECKSIG]),
-                [WitnessItem(P + X, KEY_VERSION__P521_SECP256K1, [SCHEME__SECP256K1, SCHEME__P521])],
+                push(P2.pubkey + X2.pubkey) + bytes([OP_CHECKSIG]),
+                [WitnessItem(P2.pubkey + X2.pubkey, KEY_VERSION__P521_SECP256K1, [X2, P2])],
             ),
             P2MRLeaf(
                 SIGNATURE_TYPE__HASHCOVER_SHRINCS,
                 LEAF_VERSION__TAPSCRIPT,
-                push(S) + bytes([OP_CHECKSHRINCS]),
+                push(S.pubkey) + bytes([OP_CHECKSHRINCS]),
                 [hashcover_shrincs],
             ),
             # As in HashCover's own example: secp256k1 is checked first, so its signature
@@ -309,14 +368,14 @@ class P2MRAddress:
             P2MRLeaf(
                 SIGNATURE_TYPE__HASHCOVER_SHRINCS_SECP256K1,
                 LEAF_VERSION__TAPSCRIPT,
-                push(X) + bytes([OP_CHECKSIGVERIFY]) + push(S) + bytes([OP_CHECKSHRINCS]),
-                [hashcover_shrincs, hashcover_secp256k1],
+                push(X.pubkey) + bytes([OP_CHECKSIGVERIFY]) + push(S.pubkey) + bytes([OP_CHECKSHRINCS]),
+                [hashcover_shrincs, WitnessItem(X.pubkey, 0, [X])],
             ),
             P2MRLeaf(
                 SIGNATURE_TYPE__HASHCOVER_SECP256K1,
                 LEAF_VERSION__TAPSCRIPT,
-                push(X) + bytes([OP_CHECKSIG]),
-                [hashcover_secp256k1],
+                push(X3.pubkey) + bytes([OP_CHECKSIG]),
+                [WitnessItem(X3.pubkey, 0, [X3])],
             ),
         ]
         self.script_pubkey = Script(bytes([OP_2, 32]) + merkle_root(self.leaves))
@@ -329,24 +388,6 @@ class P2MRAddress:
 
     def encode(self, network="signet"):
         return p2mr_address(self.script_pubkey, network)
-
-    def sign(self, scheme, msg, rand, shrincs_context=b"", progress=None):
-        """
-        One scheme's signature of msg: the 32-byte signature hash, then any signatures
-        before this one. rand is 32 random bytes.
-        """
-        if scheme == SCHEME__SHRINCS:
-            return native.shrincs_sign(
-                self._shrincs_seckey, msg, rand[:16], progress, self._shrincs_top_leaves, shrincs_context
-            )
-        if scheme == SCHEME__P521:
-            return native.p521_sign_keypair(self._p521_keypair, msg, rand)
-        # Always first, so it signs the signature hash alone, as BIP-340 requires
-        sig = secp256k1.schnorrsig_sign(msg, self._secp256k1_keypair, None, rand)
-        # The other two signers verify their own signatures; libsecp256k1 doesn't
-        if not secp256k1.schnorrsig_verify(sig, msg, self._secp256k1_xonly):
-            raise ValueError("Invalid secp256k1 signature")
-        return sig
 
 
 class P2MRWallet:
@@ -373,11 +414,12 @@ class P2MRWallet:
 
     def export(self):
         """
-        What the coordinator needs to watch this wallet: the public keys of the first
-        receive address and of the first few change addresses. Uppercase makes a smaller
-        QR code.
+        What the coordinator needs to watch this wallet and build its transactions: the
+        first receive address and the first few change addresses, with no public keys.
+        Each address is its tree's Merkle root, the 32 bytes after OP_2 in its output
+        script, in hex: unlike an address's text, it names no network. Uppercase makes a
+        smaller QR code.
         """
         addresses = [self.get(BRANCH__RECEIVE, 0)]
         addresses += [self.get(BRANCH__CHANGE, i) for i in range(EXPORTED_CHANGE_ADDRESSES)]
-        keys = [a.shrincs_pubkey + a.p521_pubkey + a.secp256k1_pubkey for a in addresses]
-        return EXPORT_PREFIX + "/".join([k.hex().upper() for k in keys])
+        return EXPORT_PREFIX + "/".join([a.script_pubkey.data[2:].hex().upper() for a in addresses])

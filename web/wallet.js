@@ -45,7 +45,8 @@ export function forget() {
   localStorage.removeItem(STORED_KEY);
 }
 
-const receiveKeys = (text) => text.split('/')[0];
+/* The first part of an export: the receive address's Merkle root */
+const receiveRoot = (text) => text.split('/')[0];
 
 function checkFeeRate(feeRate) {
   if (!Number.isFinite(feeRate) || feeRate < 0.1 || feeRate > 1000) {    // the coordinator's limits too
@@ -60,7 +61,7 @@ export class Wallet {
   static async open(text, key = null) {
     const wallet = new Wallet();
     await wallet.use(text.trim().toUpperCase());
-    wallet.key = key && receiveKeys(key.wallet) === receiveKeys(wallet.text) ? key : null;
+    wallet.key = key && receiveRoot(key.wallet) === receiveRoot(wallet.text) ? key : null;
     wallet.transactions = null;    // txid => raw transaction, once refresh() has run
     // The same, for what this tab got from the faucet or broadcast. The explorer may take a
     // while to list those, or be unable to look up addresses at all.

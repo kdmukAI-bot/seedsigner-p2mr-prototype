@@ -68,11 +68,11 @@ def cli(*args):
         return out
 
 
-def coordinator(*args):
+def coordinator(*args, wallet="wallet.txt"):
     user = f"{os.getuid()}:{os.getgid()}"
     return run(
         "docker", "run", "--rm", "--network", "none", "--user", user, "-v", f"{WORK}:/w", "-w", "/w",
-        "p2mr-coordinator", "--wallet", "wallet.txt", "--network", "regtest", *args,
+        "p2mr-coordinator", "--wallet", wallet, "--network", "regtest", *args,
     )
 
 
@@ -294,9 +294,12 @@ def main():
         known.append(fund(address, 90000))
         known.append(spend(FAUCET_ADDRESS, "Spends change and a receive", known, "p521_secp256k1", inputs=2, change=2))
         print("\n=== No change address left")
+        # The same wallet with only its first three change addresses, which are all used
+        with open(os.path.join(WORK, "wallet.txt")) as f:
+            write("short-wallet.txt", "/".join(f.read().split("/")[:4]))
         refused = ["create", *tx_args(known), "--signature", "p521", FAUCET_ADDRESS, "1000", "unsigned.psbt"]
         try:
-            coordinator(*refused)
+            coordinator(*refused, wallet="short-wallet.txt")
         except RuntimeError as e:
             assert "change addresses have been used" in str(e), e
             print("refused")

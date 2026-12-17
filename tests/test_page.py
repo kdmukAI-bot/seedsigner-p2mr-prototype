@@ -487,11 +487,12 @@ def reload_while_signing(page):
 
 def many_payments(page, camera, left):
     """
-    A test key never runs out of change addresses, though the signer exports only three. Each
-    payment starts before the page has had time to refresh the balance after the last one. The
-    first pays the lowest rate that the page allows, which the node has to relay.
+    A test key never runs out of change addresses. The page starts its wallet with three and
+    makes more as they are used up. Each payment starts before the page has had time to
+    refresh the balance after the last one. The first pays the lowest rate that the page
+    allows, which the node has to relay.
     """
-    print("== the same key, until it needs more change addresses than the signer exports")
+    print("== the same key, until it needs more change addresses than the page made")
     page.click("#advanced summary")
     page.check("input[value=p521]")
     for change in range(1, 5):
@@ -771,6 +772,12 @@ def main():
             photo(page, "error")
 
             spend(page, camera, "any", change=2, choice="hashcover_shrincs_secp256k1")
+            # The same wallet with only its first three change addresses, which are all
+            # used
+            short = "/".join(regtest.signer("export").split("/")[:4])
+            page.evaluate("localStorage.setItem('p2mr-addresses', %s)" % json.dumps(short))
+            page.reload()
+            page.wait_for_selector("#wallet:not([hidden])")
             page.click("#create")
             page.wait_for_selector("#error:not([hidden])")
             print("no change address left:", page.inner_text("#error"))
