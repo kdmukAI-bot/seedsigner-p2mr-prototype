@@ -4,14 +4,14 @@ Signs Pay-to-Merkle-Root (P2MR) transactions for [SHRINCSnet](https://shrincsnet
 Bitcoin test network, from a SeedSigner-style offline signer. It supports stateless SHRINCS
 signatures (post-quantum), Schnorr signatures over P-521 and secp256k1, and hybrids that
 combine them. SHRINCSnet runs two competing proposals on one chain, and the signer offers the
-signature options of both: those of the
-[Delving Bitcoin design](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338),
+signature options of both: those of
+[Waystone](https://delvingbitcoin.org/t/waystone-bitcoin-cryptography-upgrade-proposal/3789)
 and those of [HashCover](https://hashcover.org/)'s `OP_CHECKSHRINCS` in tapscript. Eight options
 in all.
 
 <p>
 <img src="docs/screenshots/800x480/01-sign-with.png" alt="The Sign With list of signature options" width="48%">
-<img src="docs/screenshots/800x480/13-signing-shrincs-p521-secp256k1-mid.png" alt="Signing with SHRINCS + P-521 + secp256k1: two check marks and a progress bar" width="48%">
+<img src="docs/screenshots/800x480/13-signing-shrincs-p521-secp256k1-mid.png" alt="Signing with Waystone SHRINCS + P-521 + secp256k1: two check marks and a progress bar" width="48%">
 </p>
 
 Choosing a signature option, then signing with the SHRINCS + P-521 + secp256k1 hybrid, at the
@@ -73,21 +73,21 @@ SHRINCS signature. P1, P2, X2, and X3 each belong to one leaf alone:
 
 | Option | Leaf version | Script | Signatures in the witness |
 |---|---|---|---|
-| SHRINCS | `0xc2` | `<0x01 S> OP_CHECKSIG` | 5,778 bytes |
-| SHRINCS + P-521 | `0xc2` | `<0x03 S P> OP_CHECKSIG` | 5,910 bytes |
-| SHRINCS + P-521 + secp256k1 | `0xc2` | `<0x07 S P X> OP_CHECKSIG` | 5,974 bytes |
-| P-521 | `0xc4` | `<P1> OP_CHECKSIG` | 132 bytes |
-| P-521 + secp256k1 | `0xc4` | `<P2 X2> OP_CHECKSIG` | 196 bytes |
+| Waystone SHRINCS | `0xc2` | `<0x01 S> OP_CHECKSIG` | 5,778 bytes |
+| Waystone SHRINCS + P-521 | `0xc2` | `<0x03 S P> OP_CHECKSIG` | 5,910 bytes |
+| Waystone SHRINCS + P-521 + secp256k1 | `0xc2` | `<0x07 S P X> OP_CHECKSIG` | 5,974 bytes |
+| Waystone P-521 | `0xc4` | `<P1> OP_CHECKSIG` | 132 bytes |
+| Waystone P-521 + secp256k1 | `0xc4` | `<P2 X2> OP_CHECKSIG` | 196 bytes |
 | HashCover SHRINCS | `0xc0` | `<S> OP_CHECKSHRINCS` | 5,777 bytes |
 | HashCover SHRINCS + secp256k1 | `0xc0` | `<X> OP_CHECKSIGVERIFY <S> OP_CHECKSHRINCS` | 5,841 bytes, in two witness items |
 | HashCover secp256k1 | `0xc0` | `<X3> OP_CHECKSIG` | 64 bytes |
 
-The first five are the Delving design's, and have no name of their own; the last three are
-HashCover's. A stateless SHRINCS signature is always 5,777 bytes, a P-521 one 132, and a
-secp256k1 one 64, so each option's size is fixed: the signer shows the exact size and fee rate
-before it signs. The `0xc2` leaf version adds a hash type byte, which it requires.
+The first five are Waystone's; the last three are HashCover's. A stateless SHRINCS signature
+is always 5,777 bytes, a P-521 one 132, and a secp256k1 one 64, so each option's size is fixed:
+the signer shows the exact size and fee rate before it signs. The `0xc2` leaf version adds a
+hash type byte, which it requires.
 
-- **The Delving design's hybrids** are one key and one signature. The parts of the signature go
+- **Waystone's hybrids** are one key and one signature. The parts of the signature go
   weakest first, and each part signs the transaction and the parts before it.
 - **HashCover has no hybrid keys.** Its hybrid is a script of two checks, and each signature
   signs the transaction alone.
@@ -366,7 +366,7 @@ scripts/web.sh          # serves it here and prints the addresses; `scripts/web.
   has no other access to it or to the network. The library has no HashCover leaves yet, so its
   descriptors can't describe these addresses: the coordinator keeps the addresses and coins
   itself, and checks HashCover signatures with the library's SHRINCS and secp256k1 code. The
-  library builds the transactions and checks the signatures of the Delving design's leaves.
+  library builds the transactions and checks the signatures of Waystone's leaves.
 - **Test keys:** `coordinator/src/keys.rs` repeats the derivation in `p2mr/wallet.py`. The two
   have to stay the same.
 

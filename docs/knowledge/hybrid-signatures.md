@@ -1,11 +1,11 @@
-# Hybrid signatures: the Delving Bitcoin design against HashCover
+# Hybrid signatures: Waystone against HashCover
 
 A hybrid spend needs a signature from each of two or three schemes, so that it stays safe
 as long as any one of them holds. SHRINCSnet runs two proposals that do this in different
 ways, and the prototype signs both. S, P, and X below are a leaf's SHRINCS, P-521, and x-only
 secp256k1 keys, and m is the BIP 342 signature hash.
 
-## The Delving design: hybrid keys
+## Waystone: hybrid keys
 
 A hybrid is one typed key and one signature, checked by one `OP_CHECKSIG`.
 
@@ -30,7 +30,7 @@ secp256k1 signature is on top of the stack, for the check that runs first. Each 
 signs m alone, with its own `key_version` (0 for secp256k1, `0x03` for SHRINCS). A broken
 secp256k1 can't steal from it, since the SHRINCS signature covers the whole transaction, but
 it could swap in another valid secp256k1 signature: that changes the witness but not the
-txid. The Delving design's chaining rules that out.
+txid. Waystone's chaining rules that out.
 
 ## Traps
 
@@ -54,7 +54,7 @@ txid. The Delving design's chaining rules that out.
   spend, which is the largest ECC hybrid signature with its hash type byte. In a tapscript
   that contains `OP_CHECKSHRINCS`, it relays items of up to 5,778 bytes.
 - **One psbt signature field for each key, keyed by the key exactly as the script pushes
-  it,** then the leaf hash, as in SHRINCSnet's rust-miniscript (`psbt_sig_key`). A Delving
+  it,** then the leaf hash, as in SHRINCSnet's rust-miniscript (`psbt_sig_key`). A Waystone
   hybrid has one field, keyed by its whole typed key. HashCover's hybrid has two, one keyed
   by X and one by S.
 - **Signing one scheme at a time across all inputs works.** A part depends only on its own

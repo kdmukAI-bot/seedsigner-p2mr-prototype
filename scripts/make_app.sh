@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 APP_REPO=${APP_REPO:-https://github.com/kdmukAI-bot/seedsigner.git}
-APP_COMMIT=e6e82962eaf13eb04b3a43b0e37cbc398439a915
+APP_COMMIT=d4cb5918dcf7eacffe7879b0db0c4361d433feab
 [ -d app ] && exit
 # All the commits, but the files of only those checked out
 git clone --quiet --filter=blob:none --no-checkout "$APP_REPO" app

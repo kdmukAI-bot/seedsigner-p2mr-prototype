@@ -11,11 +11,11 @@ const show = (id, visible = true) => { $(id).hidden = !visible; };
 const sats = (n) => `${n.toLocaleString('en-US')} sats`;
 // As the SeedSigner names them (p2mr/wallet.py)
 const NAMES = {
-  shrincs: 'SHRINCS',
-  shrincs_p521: 'SHRINCS + P-521',
-  shrincs_p521_secp256k1: 'SHRINCS + P-521 + secp256k1',
-  p521: 'P-521',
-  p521_secp256k1: 'P-521 + secp256k1',
+  shrincs: 'Waystone SHRINCS',
+  shrincs_p521: 'Waystone SHRINCS + P-521',
+  shrincs_p521_secp256k1: 'Waystone SHRINCS + P-521 + secp256k1',
+  p521: 'Waystone P-521',
+  p521_secp256k1: 'Waystone P-521 + secp256k1',
   hashcover_shrincs: 'HashCover SHRINCS',
   hashcover_shrincs_secp256k1: 'HashCover SHRINCS + secp256k1',
   hashcover_secp256k1: 'HashCover secp256k1',

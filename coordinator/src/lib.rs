@@ -8,7 +8,7 @@
 //! the web page (wasm.rs) both use it.
 //!
 //! Each address is a balanced P2MR tree of eight leaves, as p2mr/wallet.py describes:
-//! every signature option of the Delving Bitcoin design (0xc2 and 0xc4 leaves) and of
+//! every signature option of Waystone (0xc2 and 0xc4 leaves) and of
 //! HashCover (0xc0 leaves). The export holds only each address's Merkle root, so the
 //! coordinator has none of the public keys. It knows the shape of every tree, and with it
 //! the size of each signature option, so it can still work out fees. When the signer
@@ -18,8 +18,8 @@
 //!
 //! SHRINCSnet's fork of BDK has no HashCover leaves, so its descriptors can't describe
 //! these addresses. The coordinator keeps the addresses and their coins itself. BDK
-//! builds each transaction from the coins it is handed, and checks the signatures in the
-//! Delving design's leaves.
+//! builds each transaction from the coins it is handed, and checks the signatures in
+//! Waystone's leaves.
 
 use std::cmp::Reverse;
 use std::collections::{btree_map::Entry, BTreeMap, HashSet};
@@ -767,7 +767,7 @@ impl Coordinator {
                 verify_hashcover(&psbt.unsigned_tx, index, &prevouts, &leaf, &sigs)
                     .with_context(|| format!("Input {index}"))?;
             } else {
-                // SHRINCSnet's library checks the Delving design's leaves, hybrids included
+                // SHRINCSnet's library checks Waystone's leaves, hybrids included
                 p2mr::verify_finalized_psbt_input(&psbt, index).map_err(|e| anyhow!("Input {index}: {e}"))?;
             }
             signatures.push(leaf.leaf.name());

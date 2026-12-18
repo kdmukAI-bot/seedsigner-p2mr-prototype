@@ -376,7 +376,7 @@ def finish(tx, signed, signature_type):
             rest = verify_parts(item.schemes, keys, tx.sighash(i, leaf, item), sig, item.shrincs_context)
             assert rest == (bytes([item.hash_type]) if item.hash_type else b"")
         if signature_type == SIGNATURE_TYPE__HASHCOVER_SHRINCS:
-            # The Delving design's SHRINCS leaf, with its own message and context, does not
+            # Waystone's SHRINCS leaf has its own message and context, so it does not
             # take HashCover's signature
             other = address.leaf(SIGNATURE_TYPE__SHRINCS)
             S = address.shrincs_key.pubkey

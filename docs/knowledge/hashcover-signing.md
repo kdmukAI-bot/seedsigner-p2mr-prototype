@@ -1,14 +1,14 @@
-# Signing for HashCover beside the Delving Bitcoin design
+# Signing for HashCover beside Waystone
 
-SHRINCSnet runs two proposals for SHRINCS signatures on one chain. The Delving Bitcoin design
-puts typed SHRINCS keys in P2MR leaves of version `0xc2`. HashCover (bip-checkshrincs) adds
+SHRINCSnet runs two proposals for SHRINCS signatures on one chain. Waystone puts typed
+SHRINCS keys in P2MR leaves of version `0xc2`. HashCover (bip-checkshrincs) adds
 `OP_CHECKSHRINCS` (`0xd2`) to BIP 342 tapscript, which runs in leaves of version `0xc0`, in
 Taproot and in P2MR. One SHRINCS key can serve both, but almost every detail of the signature
 differs, and a mistake in any one of them gives a signature that the node refuses.
 
 ## What differs
 
-| | Delving design, leaf `0xc2` | HashCover, leaf `0xc0` |
+| | Waystone, leaf `0xc2` | HashCover, leaf `0xc0` |
 |---|---|---|
 | Key in the script | 49 bytes: the type `0x01`, then the 48-byte key | the bare 48-byte key |
 | `key_version` in the BIP 342 signature hash | the key's type, `0x01` | `0x03` |

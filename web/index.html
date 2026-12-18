@@ -103,12 +103,12 @@
       <fieldset>
         <legend>Signature</legend>
         <p class="note">Sizes are for one input.</p>
-        <label><input type="radio" name="signature" value="any" checked> <span><b>Choose on the SeedSigner</b> The fee is set for the largest, SHRINCS + P-521 + secp256k1.</span></label>
-        <label><input type="radio" name="signature" value="shrincs"> <span><b>SHRINCS</b> Post-quantum, in the Delving Bitcoin design. About 1,610 vB.</span></label>
-        <label><input type="radio" name="signature" value="shrincs_p521"> <span><b>SHRINCS + P-521</b> One hybrid key: P-521 signs, then SHRINCS signs that too. About 1,660 vB.</span></label>
-        <label><input type="radio" name="signature" value="shrincs_p521_secp256k1"> <span><b>SHRINCS + P-521 + secp256k1</b> One hybrid key of all three. About 1,680 vB.</span></label>
-        <label><input type="radio" name="signature" value="p521"> <span><b>P-521</b> Elliptic curve. About 200 vB.</span></label>
-        <label><input type="radio" name="signature" value="p521_secp256k1"> <span><b>P-521 + secp256k1</b> One hybrid key of two curves. About 230 vB.</span></label>
+        <label><input type="radio" name="signature" value="any" checked> <span><b>Choose on the SeedSigner</b> The fee is set for the largest, Waystone SHRINCS + P-521 + secp256k1.</span></label>
+        <label><input type="radio" name="signature" value="shrincs"> <span><b>Waystone SHRINCS</b> Post-quantum. About 1,610 vB.</span></label>
+        <label><input type="radio" name="signature" value="shrincs_p521"> <span><b>Waystone SHRINCS + P-521</b> One hybrid key: P-521 signs, then SHRINCS signs that too. About 1,660 vB.</span></label>
+        <label><input type="radio" name="signature" value="shrincs_p521_secp256k1"> <span><b>Waystone SHRINCS + P-521 + secp256k1</b> One hybrid key of all three. About 1,680 vB.</span></label>
+        <label><input type="radio" name="signature" value="p521"> <span><b>Waystone P-521</b> Elliptic curve. About 200 vB.</span></label>
+        <label><input type="radio" name="signature" value="p521_secp256k1"> <span><b>Waystone P-521 + secp256k1</b> One hybrid key of two curves. About 230 vB.</span></label>
         <label><input type="radio" name="signature" value="hashcover_shrincs"> <span><b>HashCover SHRINCS</b> The same SHRINCS key, through the competing HashCover proposal. About 1,610 vB.</span></label>
         <label><input type="radio" name="signature" value="hashcover_shrincs_secp256k1"> <span><b>HashCover SHRINCS + secp256k1</b> A HashCover script that checks two separate signatures. About 1,630 vB.</span></label>
         <label><input type="radio" name="signature" value="hashcover_secp256k1"> <span><b>HashCover secp256k1</b> Bitcoin's usual curve, in a HashCover leaf. About 180 vB.</span></label>

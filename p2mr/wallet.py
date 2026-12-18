@@ -2,16 +2,15 @@
 The P2MR addresses that a seed controls, and the keys behind them.
 
 Every address has its own keys. An address is a tree of eight leaves, any of which can
-spend: every signature option of the Delving Bitcoin design, and those of HashCover, the
-competing proposal that SHRINCSnet also runs. S, P, and X are the SHRINCS, P-521, and
-x-only secp256k1 keys of the leaves that need a SHRINCS signature. P1, P2, X2, and X3
-belong to one leaf each.
+spend: every signature option of Waystone, and those of HashCover, the competing proposal
+that SHRINCSnet also runs. S, P, and X are the SHRINCS, P-521, and x-only secp256k1 keys
+of the leaves that need a SHRINCS signature. P1, P2, X2, and X3 belong to one leaf each.
 
-    Delving design, PQC leaf version (0xc2):
+    Waystone, PQC leaf version (0xc2):
         SHRINCS                         <0x01 S> OP_CHECKSIG
         SHRINCS + P-521                 <0x03 S P> OP_CHECKSIG
         SHRINCS + P-521 + secp256k1     <0x07 S P X> OP_CHECKSIG
-    Delving design, ECC leaf version (0xc4):
+    Waystone, ECC leaf version (0xc4):
         P-521                           <P1> OP_CHECKSIG
         P-521 + secp256k1               <P2 X2> OP_CHECKSIG
     HashCover, tapscript leaf version (0xc0):
@@ -22,7 +21,7 @@ belong to one leaf each.
 The tree is balanced: every leaf is three levels down, so every spend carries the same
 Merkle path and the sizes of the options compare directly.
 
-The Delving design's hybrids are one key and one signature, its parts weakest first, each
+Waystone's hybrids are one key and one signature, its parts weakest first, each
 part signing the signature hash and the parts before it. HashCover has no hybrid keys: its
 hybrid is a script of two checks, and each signature signs the signature hash alone.
 
@@ -106,14 +105,14 @@ SIGNATURE_TYPES = (
     SIGNATURE_TYPE__HASHCOVER_SECP256K1,
 )
 
-# What the screens call each option. The Delving design's go by their schemes alone, as
-# the design has no name of its own. Names of schemes and proposals: not translated.
+# What the screens call each option: the proposal, then its schemes. Names of schemes and
+# proposals: not translated.
 SIGNATURE_TYPE_NAMES = {
-    SIGNATURE_TYPE__SHRINCS: "SHRINCS",
-    SIGNATURE_TYPE__SHRINCS_P521: "SHRINCS + P-521",
-    SIGNATURE_TYPE__SHRINCS_P521_SECP256K1: "SHRINCS + P-521 + secp256k1",
-    SIGNATURE_TYPE__P521: "P-521",
-    SIGNATURE_TYPE__P521_SECP256K1: "P-521 + secp256k1",
+    SIGNATURE_TYPE__SHRINCS: "Waystone SHRINCS",
+    SIGNATURE_TYPE__SHRINCS_P521: "Waystone SHRINCS + P-521",
+    SIGNATURE_TYPE__SHRINCS_P521_SECP256K1: "Waystone SHRINCS + P-521 + secp256k1",
+    SIGNATURE_TYPE__P521: "Waystone P-521",
+    SIGNATURE_TYPE__P521_SECP256K1: "Waystone P-521 + secp256k1",
     SIGNATURE_TYPE__HASHCOVER_SHRINCS: "HashCover SHRINCS",
     SIGNATURE_TYPE__HASHCOVER_SHRINCS_SECP256K1: "HashCover SHRINCS + secp256k1",
     SIGNATURE_TYPE__HASHCOVER_SECP256K1: "HashCover secp256k1",
