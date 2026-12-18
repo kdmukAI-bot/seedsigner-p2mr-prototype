@@ -356,6 +356,35 @@ int __wrap_mbedtls_mpi_gcd_modinv_odd(mbedtls_mpi *G, mbedtls_mpi *I, const mbed
 
 #define FL 17 /* limbs of P-521's field elements and scalars (544 bits) */
 
+/*
+ * UMAAL (hi:lo = x y + hi + lo in one instruction) on the Arm cores that have it, which
+ * include the Pi Zero W's ARM1176. GCC doesn't emit it for the portable code below. The
+ * product and the square each use it unless P2MR_P521_NO_UMAAL_MUL or
+ * P2MR_P521_NO_UMAAL_SQR (P2MR_P521_NO_UMAAL for both) keeps the portable code. Both
+ * versions come from pq-sig-bench (harness/common/ecc/p521_verify.c), where UMAAL made
+ * the Pi Zero 2 W's Cortex-A53 10% slower: measure each core before turning it on there.
+ * On the Pi Zero W it took verification from 27.6 to 25.2 ms and keypair signing from
+ * 52.8 to 50.7 ms. The smaller code also moved the SHRINCS code, which then signed 2%
+ * slower on the ARM: see docs/knowledge/pi-zero-w-code-layout.md. Timed there, a UMAAL
+ * took the same time for zero, small, and full-width operands, as did the UMULL that the
+ * portable code compiles to: no early termination showed up that would leak a secret
+ * operand's size.
+ */
+#if !defined(P2MR_P521_NO_UMAAL) && defined(__ARM_ARCH) && __ARM_ARCH >= 6 \
+    && (!defined(__thumb__) || defined(__thumb2__))                        \
+    && (!defined(__ARM_ARCH_PROFILE) || __ARM_ARCH_PROFILE != 'M' || defined(__ARM_FEATURE_DSP))
+#ifndef P2MR_P521_NO_UMAAL_MUL
+#define P2MR_P521_UMAAL_MUL 1
+#endif
+#ifndef P2MR_P521_NO_UMAAL_SQR
+#define P2MR_P521_UMAAL_SQR 1
+#endif
+#endif
+
+#if defined(P2MR_P521_UMAAL_MUL) || defined(P2MR_P521_UMAAL_SQR)
+#define UMAAL(lo, hi, x, y) __asm__("umaal %0, %1, %2, %3" : "+r"(lo), "+r"(hi) : "r"(x), "r"(y))
+#endif
+
 /* (c2, c1, c0) += a * b */
 #define MAC(a, b)                                                     \
     do {                                                              \
@@ -395,6 +424,46 @@ int __wrap_mbedtls_mpi_gcd_modinv_odd(mbedtls_mpi *G, mbedtls_mpi *I, const mbed
         c0 = (uint32_t)(t0_ >> 32);                                             \
         c1 = (uint32_t)(t1_ >> 32);                                             \
     } while (0)
+
+#ifdef P2MR_P521_UMAAL_MUL
+
+/* r = a * b, 17 limbs each, two rows at a time as in the portable product, each step one
+ * UMAAL per row */
+static FAST void mul_17(uint32_t *restrict r, const uint32_t *restrict a,
+                        const uint32_t *restrict b) {
+    memset(r, 0, FL * sizeof(uint32_t));
+    for (int i = 0; i < FL - 1; i += 2) {
+        const uint32_t b0 = b[i], b1 = b[i + 1];
+        uint32_t *rp = r + i;
+        uint32_t lo = rp[0], c0 = 0, c1 = 0;
+        UMAAL(lo, c0, a[0], b0);
+        rp[0] = lo;
+#pragma GCC unroll 16
+        for (int k = 1; k < FL; k++) {
+            lo = rp[k];
+            UMAAL(lo, c0, a[k], b0);
+            UMAAL(lo, c1, a[k - 1], b1);
+            rp[k] = lo;
+        }
+        lo = c0;
+        UMAAL(lo, c1, a[FL - 1], b1);
+        rp[FL] = lo;
+        rp[FL + 1] = c1;
+    }
+    /* The last row, b[16] */
+    const uint32_t bi = b[FL - 1];
+    uint32_t *rp = r + FL - 1;
+    uint32_t c = 0;
+#pragma GCC unroll 17
+    for (int j = 0; j < FL; j++) {
+        uint32_t lo = rp[j];
+        UMAAL(lo, c, a[j], bi);
+        rp[j] = lo;
+    }
+    rp[FL] = c;
+}
+
+#else
 
 static FAST void mul_17(uint32_t *restrict r, const uint32_t *restrict a,
                         const uint32_t *restrict b) {
@@ -451,6 +520,45 @@ static FAST void mul_17(uint32_t *restrict r, const uint32_t *restrict a,
     rp[FL] = carry;
 }
 
+#endif /* P2MR_P521_UMAAL_MUL */
+
+#ifdef P2MR_P521_UMAAL_SQR
+
+/* r = a^2, 17 limbs: the 136 cross products once, row by row, then doubled with the 17
+ * squares added */
+static FAST void sqr_17(uint32_t r[2 * FL], const uint32_t a[FL]) {
+    memset(r, 0, FL * sizeof(uint32_t));
+    r[2 * FL - 1] = 0;
+    /* Row i adds a[i] a[j] for j > i at r[i + j] and writes r[i + 17] */
+#pragma GCC unroll 16
+    for (int i = 0; i < FL - 1; i++) {
+        const uint32_t ai = a[i];
+        uint32_t c = 0;
+#pragma GCC unroll 16
+        for (int j = i + 1; j < FL; j++) {
+            uint32_t lo = r[i + j];
+            UMAAL(lo, c, ai, a[j]);
+            r[i + j] = lo;
+        }
+        r[i + FL] = c;
+    }
+    /* r = 2 r + the squares, 64 bits at a time */
+    uint32_t top = 0, carry = 0;
+    for (int i = 0; i < FL; i++) {
+        const uint32_t x0 = r[2 * i], x1 = r[2 * i + 1];
+        uint32_t lo = (x0 << 1) | top, hi = carry;
+        const uint32_t d1 = (x1 << 1) | (x0 >> 31);
+        top = x1 >> 31;
+        UMAAL(lo, hi, a[i], a[i]);
+        r[2 * i] = lo;
+        const uint32_t sum = d1 + hi;
+        carry = sum < hi;
+        r[2 * i + 1] = sum;
+    }
+}
+
+#else
+
 /* r = a^2, 17 limbs, by product scanning with each cross product computed once, fully
  * unrolled (5.7 KB of code). Squares are most of a point doubling's work, and a version
  * row by row took 27% longer. */
@@ -483,6 +591,8 @@ static FAST void sqr_17(uint32_t r[2 * FL], const uint32_t a[FL]) {
     }
     r[2 * FL - 1] = a0;
 }
+
+#endif /* P2MR_P521_UMAAL_SQR */
 
 
 /* The number of limbs up to the most significant nonzero one, as mbedtls_mpi_mul_mpi()

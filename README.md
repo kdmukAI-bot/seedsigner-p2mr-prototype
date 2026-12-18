@@ -246,8 +246,8 @@ board before each boot's runs:
 For a Pi Zero W with the usual display and buttons. The app is the same as the ESP32-P4's, on
 CPython. SHRINCS signs and makes keys on the Pi's GPU (the VideoCore IV's QPUs), and on the ARM
 alone when the GPU is not there or fails; both give the same keys and signatures. In the app,
-SHRINCS signing takes about 0.38 s on the GPU with the progress bar (2.9 s on the ARM alone),
-and P-521 signing about 56 ms. An address takes about 0.2 s to derive, so the export's eleven
+SHRINCS signing takes about 0.38 s on the GPU with the progress bar (3.0 s on the ARM alone),
+and P-521 signing about 53 ms. An address takes about 0.2 s to derive, so the export's eleven
 addresses take about 2.2 s
 ([docs/knowledge/pi-zero-w-gpu-key-generation.md](docs/knowledge/pi-zero-w-gpu-key-generation.md)).
 
