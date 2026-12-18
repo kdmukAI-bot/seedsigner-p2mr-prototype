@@ -24,6 +24,13 @@ void p2mr_pie_finish(void);
  * names */
 void p2mr_pie_wots_leaves(const uint8_t adrs[22], const uint32_t kp[4], uint8_t *leaf[4]);
 
+/* The SHRINCS draft's stateful WOTS+C public keys (the leaves of its stateful tree) at
+ * four positions: height[l] and index[l] for each lane, and the PRF's key pair field
+ * (the tree's shape and depth in its top half), as the draft's compressed address takes
+ * them. Each leaf[l] gets 16 bytes. */
+void p2mr_pie_wc_leaves(const uint8_t height[4], const uint32_t index[4], uint32_t prf_kp,
+                        uint8_t *leaf[4]);
+
 /* slhi_fors_node(): the root of the FORS subtree of height z (at most 12) with index idx,
  * of the FORS key pair that `adrs` names */
 void p2mr_pie_fors_node(const uint8_t adrs[22], uint32_t idx, uint32_t z, uint8_t root[16]);

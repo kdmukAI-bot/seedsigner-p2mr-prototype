@@ -1,5 +1,3 @@
-/* Copied unchanged from pq-sig-bench (MIT, kdmukai),
- * harness/linux/x_slh/xs_sha256.c (2026-12-11). */
 /*
  * Speed exploration: SHA-256 compression over native message words for x_slh/slh_fast.c.
  * With XSLH_BLOCKS_ASM, the OpenSSL ARM block function linked by the build's COMPRESS

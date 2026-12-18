@@ -1,5 +1,3 @@
-/* Copied unchanged from pq-sig-bench (MIT, kdmukai),
- * harness/linux/x_slh/xs_chain_spec.c (2026-12-11). */
 /*
  * Speed exploration: the WOTS+ chain specialized for its fixed message words
  * (XCHAIN=arm or XCHAIN=c; see gen_chain_arm.py for the block layout).

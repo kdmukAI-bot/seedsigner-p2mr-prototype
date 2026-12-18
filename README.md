@@ -51,11 +51,18 @@ It runs in three places:
 | `native/pi/` | The Raspberry Pi Zero W's SHRINCS signing and key generation, on its GPU or its ARM |
 | `tests/pi_board.py` | Drives the app on a Raspberry Pi Zero W over ssh |
 
-`native/slh_dsa/` is a copy of slhdsa-c as Blockstream's jade-hbs has it (Apache-2.0, ISC,
-or MIT), with two changes: it can hash on the ESP32's SHA unit, and it reports progress by the
-hashes done instead of once for each layer. In `web/lib/`, `ssqr.js` and `vendor/` are
-btc-datagen's QR library (MIT): its `site/ssqr.js` at commit 3ab958e, and the WebAssembly module
-that its `tools/wasm/build.sh` makes. `coordinator.wasm` is built from `coordinator/`.
+[pq-sig-bench](https://github.com/kdmukAI-bot/pq-sig-bench) (MIT) holds the optimized code for
+the ESP32-P4 and the Pi Zero W, so that anyone can reproduce its benchmark results. `native/`
+takes its copies from there. `native/pq-sig-bench-files.txt` lists the files and the
+pq-sig-bench commit they match. `scripts/check_pq_sig_bench.sh` compares them with a checkout of
+pq-sig-bench and lists any later change there.
+
+`native/slh_dsa/` is a copy of slhdsa-c as Blockstream's jade-hbs has it (Apache-2.0, ISC, or
+MIT). The copy's changes run SLH-DSA on the ESP32-P4's SHA unit and vector unit, on both cores.
+They also report progress by the hashes done instead of once for each layer. In `web/lib/`,
+`ssqr.js` and `vendor/` are btc-datagen's QR library (MIT): its `site/ssqr.js` at commit
+3ab958e, and the WebAssembly module made by its `tools/wasm/build.sh`. `coordinator.wasm` is
+built from `coordinator/`.
 
 ## Addresses
 

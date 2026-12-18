@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Copied unchanged from pq-sig-bench (MIT, kdmukai),
-# harness/linux/shim/openssl-armv4/make_be_variant.py (2026-12-11).
 """
 Generates sha256-armv4-be.S from sha256-armv4.S (OpenSSL 3.4.1 perlasm output): a copy
 of OpenSSL's integer SHA-256 block function changed into a drop-in

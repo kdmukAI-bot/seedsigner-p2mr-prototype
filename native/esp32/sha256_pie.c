@@ -303,6 +303,95 @@ void p2mr_pie_wots_leaves(const uint8_t adrs[22], const uint32_t kp[4], uint8_t 
 }
 
 /*
+ * The SHRINCS draft's stateful WOTS+C keys (the leaves of a key's stateful tree), four at
+ * a time: 32 chains of a PRF and 15 steps, then T over the 32 chain ends. The address has
+ * SLH-DSA's layout, with the leaf's height where SLH-DSA has the layer and its index where
+ * SLH-DSA has the tree, and the PRF's tree shape and depth in the top half of the key pair
+ * field; so put_head() builds these blocks too, with a base for each lane.
+ */
+#define WC_LEN 32
+#define WC_TLEN_BYTES (22 + WC_LEN * 16)                  /* 534 */
+#define WC_TLEN_BLOCKS ((WC_TLEN_BYTES + 9 + 63) / 64)    /* 9 */
+#define TYPE_WC_HASH 16
+#define TYPE_WC_PK 17
+#define TYPE_WC_PRF 21
+
+void p2mr_pie_wc_leaves(const uint8_t height[4], const uint32_t index[4], uint32_t prf_kp,
+                        uint8_t *leaf[4]) {
+    uint32_t *w = s_ctx.w;
+    uint32_t x[4];
+    base_t b[LANES];
+
+    for (int l = 0; l < LANES; l++) {
+        b[l].w0 = (uint32_t)height[l] << 24;
+        b[l].w1 = index[l] >> 8;
+        b[l].tree7 = index[l] & 0xff;
+        b[l].kp = 0;
+    }
+    for (uint32_t c = 0; c < WC_LEN; c++) {
+        for (int l = 0; l < LANES; l++) {
+            put_head(w, l, &b[l], TYPE_WC_PRF, prf_kp, c, 0, s_ctx.sk);
+            put_tail16(w, l, s_ctx.sk);
+        }
+        prefix_state(PRF);
+        hash16(PRF);
+        for (uint32_t h = 0; h < WOTS_STEPS; h++) {
+            for (int l = 0; l < LANES; l++) {
+                lane_out(l, x);
+                put_head(w, l, &b[l], TYPE_WC_HASH, 0, c, h, x);
+                w[9 * LANES + l] = (x[3] << 16) | 0x8000u;
+            }
+            if (h == 0) {
+                prefix_state(CHAIN);
+            }
+            hash16(CHAIN);
+        }
+        for (int l = 0; l < LANES; l++) {
+            lane_out(l, x);
+            uint8_t *m = s_ctx.msg[l] + 22 + 16 * c;
+            put_be32(m, x[0]);
+            put_be32(m + 4, x[1]);
+            put_be32(m + 8, x[2]);
+            put_be32(m + 12, x[3]);
+        }
+    }
+
+    /* T over the 32 chain ends, with the PK type and the rest of the address zero */
+    const uint32_t bits = (64 + WC_TLEN_BYTES) * 8;
+    for (int l = 0; l < LANES; l++) {
+        uint8_t *m = s_ctx.msg[l];
+        put_be32(m, b[l].w0);
+        put_be32(m + 4, b[l].w1);
+        m[8] = (uint8_t)b[l].tree7;
+        m[9] = TYPE_WC_PK;
+        memset(m + 10, 0, 12);
+        m[WC_TLEN_BYTES] = 0x80;
+        memset(m + WC_TLEN_BYTES + 1, 0, WC_TLEN_BLOCKS * 64 - WC_TLEN_BYTES - 1 - 4);
+        put_be32(m + WC_TLEN_BLOCKS * 64 - 4, bits);
+    }
+    memcpy(s_ctx.st, s_ctx.h0, sizeof(s_ctx.st));
+    for (int blk = 0; blk < WC_TLEN_BLOCKS; blk++) {
+        for (int l = 0; l < LANES; l++) {
+            const uint8_t *m = s_ctx.msg[l] + 64 * blk;
+            for (int i = 0; i < 16; i++) {
+                w[i * LANES + l] = be32(m + 4 * i);
+            }
+        }
+        PIE_CALL(p2mr_sha4_compress(s_ctx.st, w, s_ctx.ae));
+    }
+    for (int l = 0; l < LANES; l++) {
+        uint32_t any = 0;
+        for (int i = 0; i < 4; i++) {
+            any |= s_ctx.st[i * LANES + l];
+            put_be32(leaf[l] + 4 * i, s_ctx.st[i * LANES + l]);
+        }
+        if (any == 0) {
+            abort();
+        }
+    }
+}
+
+/*
  * The nodes one level up: `count` nodes (a power of 2) of height `height`, the first with
  * index `first` at that height, become count / 2 nodes in place, four hashes at a time
  */

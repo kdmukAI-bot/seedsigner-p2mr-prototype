@@ -1,5 +1,3 @@
-/* Copied unchanged from pq-sig-bench (MIT, kdmukai),
- * harness/linux/shim/sha256_block.h (2026-12-11). */
 /*
  * OpenSSL's ARM SHA-256 block function, assembled from shim/openssl-armv4/sha256-armv4.S
  * and renamed at assembly time (sha256_block_data_order -> pqb_sha256_blocks), so it

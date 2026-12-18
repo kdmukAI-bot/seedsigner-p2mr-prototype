@@ -1056,12 +1056,14 @@ static void p2mr_two_cores_run(slh_var_t *var, p2mr_fors_pool_t *pool)
   pool->var.prog_cb = NULL;
   pool->var.soft_sha = 1;
   pool->finished = xSemaphoreCreateBinary();
-  /* Priority 1, as the display task's: at the idle priority it would get only half of
-   * the core, since ESP-IDF's idle task does not yield to tasks of its own priority. The
-   * stack also holds the PIE's registers if another task on core 0 takes the PIE. */
+  /* On the other core from the caller's (core 0 in the application, whose MicroPython
+   * task runs on core 1). Priority 1, as the display task's: at the idle priority it would
+   * get only half of the core, since ESP-IDF's idle task does not yield to tasks of its
+   * own priority. The stack also holds the PIE's registers if another task on that core
+   * takes the PIE. */
   started = pool->finished != NULL &&
             xTaskCreatePinnedToCore(p2mr_fors_second_core, "p2mr_fors", 6144, pool, 1, NULL,
-                                    0) == pdPASS;
+                                    1 - (int)xPortGetCoreID()) == pdPASS;
   var->prog_extra = &pool->second_hashes;
 
   /* The leaves, on this core and the unit */

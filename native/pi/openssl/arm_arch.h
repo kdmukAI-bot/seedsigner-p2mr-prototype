@@ -1,5 +1,3 @@
-/* Copied unchanged from pq-sig-bench (MIT, kdmukai),
- * harness/linux/shim/openssl-armv4/arm_arch.h (2026-12-11). */
 /*
  * Stand-in for OpenSSL's crypto/arm_arch.h, so that sha256-armv4.S (generated from
  * OpenSSL 3.4.1's crypto/sha/asm/sha256-armv4.pl with the linux32 flavour) assembles on

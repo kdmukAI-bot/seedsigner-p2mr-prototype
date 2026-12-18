@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Copied unchanged from pq-sig-bench (MIT, kdmukai),
-# harness/linux/x_slh/gen_chain_arm.py (2026-12-11).
 """
 Speed exploration: generate xs_chain_arm.S, a WOTS+ chain for SLH-DSA with SHA-256 and
 n = 16 (x_slh/slh_fast.c, XCHAIN=arm), in 32-bit ARM code that uses ARMv6 instructions

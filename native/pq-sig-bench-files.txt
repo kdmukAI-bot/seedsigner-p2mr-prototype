@@ -1,0 +1,42 @@
+# The files in native/ that come from pq-sig-bench
+# (https://github.com/kdmukAI-bot/pq-sig-bench, MIT). pq-sig-bench holds the optimized code
+# so that anyone can reproduce its benchmark results. This folder copies it from there.
+# scripts/check_pq_sig_bench.sh compares the copies with a checkout of pq-sig-bench.
+#
+# "same" files match pq-sig-bench's byte for byte at the commit below. "adapted" files were
+# cut down to the Pi Zero W's code paths and changed for the app. pq-sig-bench's changes to
+# their sources up to the commit below have been reviewed. The prototype needed none of
+# them: they add threads, NEON code, and the stateful tree.
+
+commit 6e4b4b941e4cf11c4bc90b30e3f3ffa9f54ddcd0
+
+# ESP32-P4: the SHA unit, the PIE's four lanes, and slhdsa-c's two-core signer
+same     native/esp32/gen_sha256_pie.py      harness/esp-idf/main/p4/esp32/gen_sha256_pie.py
+same     native/esp32/linker.lf              harness/esp-idf/main/p4/esp32/linker.lf
+same     native/esp32/sha256_hardware.c      harness/esp-idf/main/p4/esp32/sha256_hardware.c
+same     native/esp32/sha256_pie.S           harness/esp-idf/main/p4/esp32/sha256_pie.S
+same     native/esp32/sha256_pie.c           harness/esp-idf/main/p4/esp32/sha256_pie.c
+same     native/esp32/sha256_pie.h           harness/esp-idf/main/p4/esp32/sha256_pie.h
+same     native/sha256_hold.h                harness/esp-idf/main/p4/sha256_hold.h
+same     native/slh_dsa/sha2_256.c           harness/esp-idf/main/p4/slh_dsa/sha2_256.c
+same     native/slh_dsa/sha2_api.h           harness/esp-idf/main/p4/slh_dsa/sha2_api.h
+same     native/slh_dsa/slh_dsa.c            harness/esp-idf/main/p4/slh_dsa/slh_dsa.c
+same     native/slh_dsa/slh_sha2.c           harness/esp-idf/main/p4/slh_dsa/slh_sha2.c
+same     native/slh_dsa/slh_var.h            harness/esp-idf/main/p4/slh_dsa/slh_var.h
+
+# Pi Zero W: the ARM's chain code and SHA-256, and the GPU's kernels
+same     native/pi/gen_chain_arm.py          harness/linux/x_slh/gen_chain_arm.py
+same     native/pi/xs_chain_spec.c           harness/linux/x_slh/xs_chain_spec.c
+same     native/pi/xs_sha256.c               harness/linux/x_slh/xs_sha256.c
+same     native/pi/gen_sha.py                harness/linux/x_gpu/gen_sha.py
+same     native/pi/qpu_asm.py                harness/linux/x_gpu/qpu_asm.py
+same     native/pi/sha256_block.h            harness/linux/shim/sha256_block.h
+same     native/pi/openssl/arm_arch.h        harness/linux/shim/openssl-armv4/arm_arch.h
+same     native/pi/openssl/make_be_variant.py harness/linux/shim/openssl-armv4/make_be_variant.py
+same     native/pi/openssl/sha256-armv4.S    harness/linux/shim/openssl-armv4/sha256-armv4.S
+
+# Pi Zero W: the signer and the GPU driver
+adapted  native/pi/slh_fast.c                harness/linux/x_slh/slh_fast.c
+adapted  native/pi/x_slh_impl.h              harness/linux/x_slh/x_slh_impl.h
+adapted  native/pi/xs_gpu.c                  harness/linux/x_gpu/xs_gpu.c
+adapted  native/pi/x_gpu_mbox.h              harness/linux/x_gpu/x_gpu_mbox.h

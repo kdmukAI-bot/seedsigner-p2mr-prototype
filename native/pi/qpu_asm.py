@@ -1,5 +1,3 @@
-# Copied unchanged from pq-sig-bench (MIT, kdmukai),
-# harness/linux/x_gpu/qpu_asm.py (2026-12-11).
 """Small assembler and simulator for the VideoCore IV QPU (BCM2835 / BCM2837 V3D).
 
 Covers only what the x_gpu kernels use: integer add-ALU operations, mul-ALU moves,

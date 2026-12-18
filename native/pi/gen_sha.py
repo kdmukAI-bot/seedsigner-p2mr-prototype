@@ -1,5 +1,3 @@
-# Copied unchanged from pq-sig-bench (MIT, kdmukai),
-# harness/linux/x_gpu/gen_sha.py (2026-12-11).
 """SHA-256 WOTS+ chain kernel for the VideoCore IV QPU, 16 chains per QPU program pass.
 
 Each lane runs one chain of STEPS chain steps. A step is one SHA-256 compression from the
